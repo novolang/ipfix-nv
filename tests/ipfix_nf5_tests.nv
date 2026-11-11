@@ -1,0 +1,170 @@
+// ipfix_nf5_tests.nv — the NetFlow version 5 export datagram: the 24-byte
+// header, the 48-byte record, and the writer that rebuilds them.
+//
+// The datagram is written out by hand from the layout Cisco documents for
+// NetFlow version 5 ("NetFlow Export Datagram Format", version 5 header
+// and flow record), with the field names beside the bytes.
+
+use std.test
+use std.bytes
+use ipfixmsg
+use nfv5
+
+// A datagram from hexadecimal text.
+fn load(hex: Str) -> Vec[u8; 1500]
+    var m: Vec[u8; 1500] = Vec.new()
+    for b in bytes.to_byte_list(bytes.from_hex(hex) ?? bytes.zeros(0))
+        let _p = m.push(b)
+    m
+
+// Whether two datagrams hold the same bytes.
+fn same(var a: Vec[u8; 1500], var b: Vec[u8; 1500]) -> Bool
+    var eq = a.len() == b.len()
+    for i in 0..a.len()
+        if i < b.len() and a[i] != b[i]
+            eq = false
+    eq
+
+// The header:
+//   0005 0002                 version 5, two records
+//   0036ee80                  system uptime 3,600,000 ms
+//   6553f100                  UNIX seconds 1,700,000,000
+//   0007a120                  UNIX nanoseconds 500,000
+//   000003e8                  flow sequence 1000
+//   01 02                     engine type 1, engine id 2
+//   4064                      sampling mode 1 (top two bits), interval 100
+fn header_hex() -> Str
+    "0005" + "0002" + "0036ee80" + "6553f100" + "0007a120" + "000003e8" + "01" + "02" + "4064"
+
+// A TCP flow 192.0.2.1:12345 to 198.51.100.7:443, ten packets, 1500
+// octets, SYN+ACK+PSH+FIN (0x1b), from AS 64496 to AS 64497, both /24.
+//   c0000201 c6336407 c00002fe        source, destination, next hop
+//   0003 0004                         input interface 3, output interface 4
+//   0000000a 000005dc                 10 packets, 1500 octets
+//   002dc6c0 003567e0                 first and last at 3,000,000 and 3,500,000 ms
+//   3039 01bb                         ports 12345 and 443
+//   00 1b 06 00                       pad, TCP flags 0x1b, protocol 6, ToS 0
+//   fbf0 fbf1 18 18 0000              AS numbers, masks, pad
+fn flow_tcp_hex() -> Str
+    "c0000201" + "c6336407" + "c00002fe" + "0003" + "0004" + "0000000a" + "000005dc" + "002dc6c0" + "003567e0" + "3039" + "01bb" + "00" + "1b" + "06" + "00" + "fbf0" + "fbf1" + "18" + "18" + "0000"
+
+// A UDP flow 192.0.2.2:53 to 198.51.100.8:53000, one packet of 76 octets,
+// ToS 0x10, no AS numbers, masks /24 and /32.
+fn flow_udp_hex() -> Str
+    "c0000202" + "c6336408" + "c00002fe" + "0003" + "0004" + "00000001" + "0000004c" + "0036ee80" + "0036ee80" + "0035" + "cf08" + "00" + "00" + "11" + "10" + "0000" + "0000" + "18" + "20" + "0000"
+
+fn datagram_hex() -> Str
+    header_hex() + flow_tcp_hex() + flow_udp_hex()
+
+@test
+fn test_the_header_is_read_field_by_field() [io]
+    var m = load(datagram_hex())
+    test.assert_eq(m.len(), 24 + 96)
+    test.assert_eq(ipfixmsg.validate(var m), ipfixmsg.IPFIX_FAULT_NONE)
+    test.assert_eq(ipfixmsg.version(var m), 5)
+    test.assert_eq(nfv5.nf5_count(var m), 2)
+    test.assert_eq(nfv5.nf5_sys_uptime(var m), 3600000)
+    test.assert_eq(nfv5.nf5_unix_secs(var m), 1700000000)
+    test.assert_eq(nfv5.nf5_unix_nsecs(var m), 500000)
+    test.assert_eq(nfv5.nf5_sequence(var m), 1000)
+    test.assert_eq(nfv5.nf5_engine_type(var m), 1)
+    test.assert_eq(nfv5.nf5_engine_id(var m), 2)
+    test.assert_eq(nfv5.nf5_sampling_mode(var m), 1)
+    test.assert_eq(nfv5.nf5_sampling_interval(var m), 100)
+    test.assert_eq(ipfixmsg.domain(var m), 0x0102)
+
+@test
+fn test_the_records_are_read_field_by_field() [io]
+    var m = load(datagram_hex())
+    let a = nfv5.nf5_record(var m, 0)
+    test.assert_eq(a.src, 0xC0000201)
+    test.assert_eq(a.dst, 0xC6336407)
+    test.assert_eq(a.nexthop, 0xC00002FE)
+    test.assert_eq(a.input, 3)
+    test.assert_eq(a.output, 4)
+    test.assert_eq(a.packets, 10)
+    test.assert_eq(a.octets, 1500)
+    test.assert_eq(a.first, 3000000)
+    test.assert_eq(a.last, 3500000)
+    test.assert_eq(a.srcport, 12345)
+    test.assert_eq(a.dstport, 443)
+    test.assert_eq(a.tcp_flags, 0x1b)
+    test.assert_eq(a.protocol, 6)
+    test.assert_eq(a.tos, 0)
+    test.assert_eq(a.src_as, 64496)
+    test.assert_eq(a.dst_as, 64497)
+    test.assert_eq(a.src_mask, 24)
+    test.assert_eq(a.dst_mask, 24)
+    let b = nfv5.nf5_record(var m, 1)
+    test.assert_eq(b.src, 0xC0000202)
+    test.assert_eq(b.dst, 0xC6336408)
+    test.assert_eq(b.packets, 1)
+    test.assert_eq(b.octets, 76)
+    test.assert_eq(b.first, 3600000)
+    test.assert_eq(b.last, 3600000)
+    test.assert_eq(b.srcport, 53)
+    test.assert_eq(b.dstport, 53000)
+    test.assert_eq(b.tcp_flags, 0)
+    test.assert_eq(b.protocol, 17)
+    test.assert_eq(b.tos, 0x10)
+    test.assert_eq(b.src_as, 0)
+    test.assert_eq(b.dst_mask, 32)
+    test.case("a record the datagram does not hold reads as zeros")
+    let c = nfv5.nf5_record(var m, 2)
+    test.assert_eq(c.src, 0)
+    test.assert_eq(c.protocol, 0)
+    test.assert_eq(nfv5.nf5_record(var m, -1).octets, 0)
+
+@test
+fn test_the_writer_rebuilds_the_datagram_byte_for_byte() [io]
+    var m = load(datagram_hex())
+    var out: Vec[u8; 1500] = Vec.new()
+    nfv5.nf5_begin(var out, 3600000, 1700000000, 500000, 1000, 1, 2, 0x4064)
+    test.assert_eq(out.len(), 24)
+    test.assert_eq(ipfixmsg.u16_at(var out, 2), 0)
+    test.assert_eq(nfv5.nf5_put_record(var out, nfv5.nf5_record(var m, 0)), true)
+    test.assert_eq(ipfixmsg.u16_at(var out, 2), 1)
+    test.assert_eq(nfv5.nf5_put_record(var out, nfv5.nf5_record(var m, 1)), true)
+    test.assert_eq(ipfixmsg.u16_at(var out, 2), 2)
+    test.assert_eq(same(var out, var m), true)
+    test.assert_eq(ipfixmsg.validate(var out), ipfixmsg.IPFIX_FAULT_NONE)
+
+@test
+fn test_a_datagram_holds_at_most_thirty_records() [io]
+    var m = load(datagram_hex())
+    let r = nfv5.nf5_record(var m, 0)
+    var out: Vec[u8; 1500] = Vec.new()
+    nfv5.nf5_begin(var out, 1, 2, 3, 4, 0, 0, 0)
+    for _ in 0..30
+        test.assert_eq(nfv5.nf5_put_record(var out, r), true)
+    test.assert_eq(out.len(), 24 + 30 * 48)
+    test.assert_eq(nfv5.nf5_put_record(var out, r), false)
+    test.assert_eq(nfv5.nf5_count(var out), 30)
+    test.assert_eq(out.len(), 1464)
+    test.assert_eq(ipfixmsg.validate(var out), ipfixmsg.IPFIX_FAULT_NONE)
+
+@test
+fn test_a_record_cannot_be_put_in_a_datagram_that_was_not_begun_or_is_full() [io]
+    var m = load(datagram_hex())
+    let r = nfv5.nf5_record(var m, 0)
+    var empty: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(nfv5.nf5_put_record(var empty, r), false)
+    test.case("a header whose count disagrees with the bytes")
+    var odd = load(header_hex())
+    test.assert_eq(nfv5.nf5_put_record(var odd, r), false)
+    test.case("a buffer with room for the header and not the record")
+    var nearly: Vec[u8; 1500] = Vec.new()
+    nfv5.nf5_begin(var nearly, 1, 2, 3, 4, 0, 0, 0)
+    for _ in 0..1470
+        let _p = nearly.push(0 as u8)
+    test.assert_eq(nfv5.nf5_put_record(var nearly, r), false)
+
+@test
+fn test_the_header_writer_sets_every_field() [io]
+    var out: Vec[u8; 1500] = Vec.new()
+    nfv5.nf5_begin(var out, 1, 2, 3, 4, 5, 6, 7)
+    test.assert_eq(out.len(), 24)
+    test.assert_eq(nfv5.nf5_sampling_mode(var out), 0)
+    test.assert_eq(nfv5.nf5_sampling_interval(var out), 7)
+    test.assert_eq(nfv5.nf5_engine_type(var out), 5)
+    test.assert_eq(nfv5.nf5_engine_id(var out), 6)

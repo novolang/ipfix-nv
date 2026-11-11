@@ -1,0 +1,610 @@
+// ipfixcol.nv — the collecting process: a table of templates kept per
+// observation domain and transport session, filled from the Template
+// Sets and Options Template Sets of IPFIX (RFC 7011 section 8) and the
+// template flowsets of NetFlow version 9 (RFC 3954 section 5), emptied by
+// a Template Withdrawal, and used to walk the records of a data set and
+// decode their fields.
+//
+// Every function is `@tier(embedded)` and `@no_alloc`.  The table holds
+// `IPFIX_MAX_TEMPLATES` templates of up to `ipfixmsg.IPFIX_MAX_FIELDS`
+// fields each, in the collector's own storage.  A template that does not
+// fit is counted and dropped.
+//
+// A template is named by the transport session it arrived on, the
+// observation domain of the message (the source identifier for version 9)
+// and its own identifier.  The session is a number the caller chooses
+// for the exporter and the connection or address pair the messages come
+// from; two exporters that use the same domain and template identifier
+// never share a template.
+//
+// The caller's loop is three calls:
+//
+//   fault = collector_receive(col, session, transport, now, msg)
+//   idx = data_template(col, session, msg, set)    // for each set of the message
+//   rec = record_first(msg, col, idx, set)         // and then record_next
+//
+// and `field_value` decodes a field of a record.
+
+use ipfixmsg
+use ipfixie
+
+// ── Numbers ─────────────────────────────────────────────────────────
+
+// How many templates the table holds.
+pub const IPFIX_MAX_TEMPLATES = 8
+
+// The transport a message arrived on: UDP, whose templates are refreshed
+// and so can be forgotten (`collector_expire`) and where a withdrawal
+// does not apply (section 8.1).
+pub const IPFIX_TRANSPORT_UDP = 0
+// TCP.
+pub const IPFIX_TRANSPORT_TCP = 1
+// SCTP.
+pub const IPFIX_TRANSPORT_SCTP = 2
+
+// One template or options template held by the collector.
+pub @value
+struct IpfixTemplate
+    used: Bool
+    // 10 for an IPFIX template, 9 for a NetFlow version 9 template.
+    version: Int
+    session: Int
+    domain: Int
+    tid: Int
+    options: Bool
+    // The number of leading fields that are scope fields.
+    scope_count: Int
+    // The number of fields the exporter declared, which may be more than
+    // the table keeps.
+    count: Int
+    // The bytes of the shortest record: the fixed lengths plus one for
+    // each variable-length field.
+    min_len: Int
+    var_count: Int
+    // The `now` of the message that last defined or refreshed it.
+    last_seen: Int
+    fields: Vec[IpfixField; 24]
+
+// The collecting process's state.
+pub @value
+struct IpfixCollector
+    templates: Vec[IpfixTemplate; 8]
+    // Template records that were not kept: the table or the field limit
+    // was full, or the record was not valid.
+    dropped: Int
+    // Templates removed by a withdrawal.
+    withdrawn: Int
+    // Withdrawals that were not applied: over UDP, or for a template the
+    // collector does not hold.
+    ignored: Int
+    // Templates replaced by a different definition under the same name.
+    redefined: Int
+
+// A collector with no templates.
+pub @tier(embedded)
+@no_alloc
+fn collector_new() -> IpfixCollector
+    var c = IpfixCollector { templates: Vec.new(), dropped: 0, withdrawn: 0, ignored: 0, redefined: 0 }
+    for _ in 0..IPFIX_MAX_TEMPLATES
+        let _p = c.templates.push(IpfixTemplate { used: false, version: 0, session: 0, domain: 0, tid: 0,
+                                                  options: false, scope_count: 0, count: 0, min_len: 0,
+                                                  var_count: 0, last_seen: 0, fields: Vec.new() })
+    c
+
+// ── Reading the table ───────────────────────────────────────────────
+
+// How many templates the collector holds.
+pub @tier(embedded)
+@no_alloc
+fn collector_template_count(var c: IpfixCollector) -> Int
+    var n = 0
+    for i in 0..IPFIX_MAX_TEMPLATES
+        if c.templates[i].used
+            n = n + 1
+    n
+
+// The slot of the template named by `session`, `domain`, `version` and
+// `tid`, or -1.
+pub @tier(embedded)
+@no_alloc
+fn collector_find(var c: IpfixCollector, session: Int, domain: Int, version: Int, tid: Int) -> Int
+    var found = -1
+    for i in 0..IPFIX_MAX_TEMPLATES
+        if found < 0 and c.templates[i].used and c.templates[i].session == session and c.templates[i].domain == domain and c.templates[i].version == version and c.templates[i].tid == tid
+            found = i
+    found
+
+// The identifier of the template in slot `idx`.
+pub @tier(embedded)
+@no_alloc
+fn template_id(var c: IpfixCollector, idx: Int) -> Int
+    c.templates[idx].tid
+
+// The number of fields the exporter declared for the template in slot
+// `idx`.
+pub @tier(embedded)
+@no_alloc
+fn template_field_count(var c: IpfixCollector, idx: Int) -> Int
+    c.templates[idx].count
+
+// The number of scope fields of an options template, 0 for a template.
+pub @tier(embedded)
+@no_alloc
+fn template_scope_count(var c: IpfixCollector, idx: Int) -> Int
+    c.templates[idx].scope_count
+
+// Whether the template in slot `idx` is an options template.
+pub @tier(embedded)
+@no_alloc
+fn template_is_options(var c: IpfixCollector, idx: Int) -> Bool
+    c.templates[idx].options
+
+// The version of the protocol that defined the template: 10 or 9.
+pub @tier(embedded)
+@no_alloc
+fn template_version(var c: IpfixCollector, idx: Int) -> Int
+    c.templates[idx].version
+
+// The information element identifier of field `f` of the template.
+pub @tier(embedded)
+@no_alloc
+fn template_field_id(var c: IpfixCollector, idx: Int, f: Int) -> Int
+    c.templates[idx].fields[f].id as Int
+
+// The length of field `f`: bytes, or `ipfixmsg.IPFIX_VARLEN`.
+pub @tier(embedded)
+@no_alloc
+fn template_field_length(var c: IpfixCollector, idx: Int, f: Int) -> Int
+    c.templates[idx].fields[f].length as Int
+
+// The enterprise number of field `f`, 0 for an IANA element.
+pub @tier(embedded)
+@no_alloc
+fn template_field_enterprise(var c: IpfixCollector, idx: Int, f: Int) -> Int
+    c.templates[idx].fields[f].enterprise as Int
+
+// The abstract data type of field `f`: the registry's for an IANA
+// element, octetArray for an enterprise element.
+pub @tier(embedded)
+@no_alloc
+fn template_field_type(var c: IpfixCollector, idx: Int, f: Int) -> Int
+    if c.templates[idx].fields[f].enterprise != 0
+        ipfixie.IPFIX_T_OCTETS
+    else
+        ipfixie.ie_type(c.templates[idx].fields[f].id as Int)
+
+// Whether two collectors' field `f`, or a template's own field `f`, is a
+// scope field.
+pub @tier(embedded)
+@no_alloc
+fn template_field_is_scope(var c: IpfixCollector, idx: Int, f: Int) -> Bool
+    f < c.templates[idx].scope_count
+
+// ── Filling the table ───────────────────────────────────────────────
+
+// The slot a template of this name takes: the one it already has, a free
+// one, or -1 when the table is full.
+@tier(embedded)
+@no_alloc
+fn slot_for(var c: IpfixCollector, session: Int, domain: Int, version: Int, tid: Int) -> Int
+    let held = collector_find(var c, session, domain, version, tid)
+    var free = -1
+    for i in 0..IPFIX_MAX_TEMPLATES
+        if free < 0 and not c.templates[i].used
+            free = i
+    if held >= 0
+        held
+    else
+        free
+
+// Whether the `count` field specifiers at `pos` of the message (`wire`
+// is 10 for IPFIX specifiers, which may carry an enterprise number, and 9
+// for version 9) are the fields the slot already holds.
+@tier(embedded)
+@no_alloc
+fn same_fields(var c: IpfixCollector, slot: Int, var m: Vec[u8; 1500], pos: Int, count: Int,
+               wire: Int) -> Bool
+    var same = c.templates[slot].used and c.templates[slot].count == count and count <= ipfixmsg.IPFIX_MAX_FIELDS
+    var p = pos
+    for k in 0..count
+        if k < ipfixmsg.IPFIX_MAX_FIELDS
+            let f = read_spec(var m, p, wire)
+            if same and k < c.templates[slot].fields.len()
+                if c.templates[slot].fields[k].id != f.id or c.templates[slot].fields[k].length != f.length or c.templates[slot].fields[k].enterprise != f.enterprise
+                    same = false
+            p = p + spec_len(var m, p, wire)
+    same
+
+// The field specifier at `at` for protocol `wire`: IPFIX or version 9.
+@tier(embedded)
+@no_alloc
+fn read_spec(var m: Vec[u8; 1500], at: Int, wire: Int) -> ipfixmsg.IpfixField
+    if wire == ipfixmsg.NF9_VERSION
+        ipfixmsg.field(ipfixmsg.u16_at(var m, at), ipfixmsg.u16_at(var m, at + 2), 0)
+    else
+        ipfixmsg.read_field(var m, at)
+
+// The length on the wire of the field specifier at `at`.
+@tier(embedded)
+@no_alloc
+fn spec_len(var m: Vec[u8; 1500], at: Int, wire: Int) -> Int
+    if wire == ipfixmsg.NF9_VERSION
+        4
+    else
+        ipfixmsg.field_wire_len(var m, at)
+
+// Store a template, whose `count` field specifiers start at `pos`, in the
+// table.  A template identical to the one held is only refreshed; one that
+// differs replaces it and is counted as redefined.  Answers false, and
+// counts the record as dropped, when the table is full, the record has
+// more fields than the table keeps, or its records would be empty.
+@tier(embedded)
+@no_alloc
+fn store(var c: IpfixCollector, session: Int, domain: Int, version: Int, tid: Int, options: Bool,
+         scope_count: Int, count: Int, now: Int, var m: Vec[u8; 1500], pos: Int) -> Bool
+    let slot = slot_for(var c, session, domain, version, tid)
+    if slot < 0 or count > ipfixmsg.IPFIX_MAX_FIELDS
+        c.dropped = c.dropped + 1
+        return false
+    let same = same_fields(var c, slot, var m, pos, count, version) and c.templates[slot].options == options and c.templates[slot].scope_count == scope_count
+    if same
+        c.templates[slot].last_seen = now
+        return true
+    if c.templates[slot].used
+        c.redefined = c.redefined + 1
+    c.templates[slot].fields.clear()
+    var p = pos
+    var min_len = 0
+    var var_count = 0
+    for _ in 0..count
+        let f = read_spec(var m, p, version)
+        let _pushed = c.templates[slot].fields.push(f)
+        p = p + spec_len(var m, p, version)
+        if (f.length as Int) == ipfixmsg.IPFIX_VARLEN
+            var_count = var_count + 1
+            min_len = min_len + 1
+        else
+            min_len = min_len + f.length as Int
+    if min_len == 0
+        c.dropped = c.dropped + 1
+        c.templates[slot].used = false
+        return false
+    c.templates[slot].used = true
+    c.templates[slot].version = version
+    c.templates[slot].session = session
+    c.templates[slot].domain = domain
+    c.templates[slot].tid = tid
+    c.templates[slot].options = options
+    c.templates[slot].scope_count = scope_count
+    c.templates[slot].count = count
+    c.templates[slot].min_len = min_len
+    c.templates[slot].var_count = var_count
+    c.templates[slot].last_seen = now
+    true
+
+// Remove the template in `slot`.
+@tier(embedded)
+@no_alloc
+fn free_slot(var c: IpfixCollector, slot: Int)
+    c.templates[slot].used = false
+
+// Apply a withdrawal of template `tid` read from a set for templates or
+// for options templates.  Over UDP a withdrawal does not apply (section
+// 8.1).  The identifiers 2 and 3 withdraw every template, or every options
+// template, of the domain.
+@tier(embedded)
+@no_alloc
+fn withdraw(var c: IpfixCollector, session: Int, domain: Int, tid: Int, options: Bool,
+            transport: Int)
+    if transport == IPFIX_TRANSPORT_UDP
+        c.ignored = c.ignored + 1
+        return
+    if tid == ipfixmsg.IPFIX_SET_TEMPLATE or tid == ipfixmsg.IPFIX_SET_OPTIONS_TEMPLATE
+        var any = false
+        for i in 0..IPFIX_MAX_TEMPLATES
+            if c.templates[i].used and c.templates[i].session == session and c.templates[i].domain == domain and c.templates[i].version == ipfixmsg.IPFIX_VERSION and c.templates[i].options == options
+                free_slot(var c, i)
+                c.withdrawn = c.withdrawn + 1
+                any = true
+        if not any
+            c.ignored = c.ignored + 1
+    else
+        let slot = collector_find(var c, session, domain, ipfixmsg.IPFIX_VERSION, tid)
+        if slot >= 0 and c.templates[slot].options == options
+            free_slot(var c, slot)
+            c.withdrawn = c.withdrawn + 1
+        else
+            c.ignored = c.ignored + 1
+
+// The records of an IPFIX Template Set or Options Template Set at `at`.
+@tier(embedded)
+@no_alloc
+fn read_ipfix_templates(var c: IpfixCollector, session: Int, domain: Int, transport: Int, now: Int,
+                        var m: Vec[u8; 1500], at: Int, options: Bool)
+    var pos = at + ipfixmsg.IPFIX_SET_HEADER_LEN
+    let end = at + ipfixmsg.set_length(var m, at)
+    var live = true
+    for _ in 0..375
+        if live and pos + 4 <= end
+            let tid = ipfixmsg.u16_at(var m, pos)
+            let count = ipfixmsg.u16_at(var m, pos + 2)
+            if count == 0
+                withdraw(var c, session, domain, tid, options, transport)
+                pos = pos + 4
+            else
+                var head = 4
+                var scope = 0
+                if options
+                    head = 6
+                    scope = ipfixmsg.u16_at(var m, pos + 4)
+                var q = pos + head
+                if count * 4 > end - q
+                    live = false
+                else
+                    for _ in 0..count
+                        q = q + ipfixmsg.field_wire_len(var m, q)
+                    if q > end or pos + head > end
+                        live = false
+                    elif tid < ipfixmsg.IPFIX_SET_DATA_MIN or options and (scope < 1 or scope > count)
+                        c.dropped = c.dropped + 1
+                        pos = q
+                    else
+                        let _kept = store(var c,
+                            session,
+                            domain,
+                            ipfixmsg.IPFIX_VERSION,
+                            tid,
+                            options,
+                            scope,
+                            count,
+                            now,
+                            var m,
+                            pos + head)
+                        pos = q
+        else
+            live = false
+
+// The records of a version 9 Template FlowSet (`options` false) or Options
+// Template FlowSet at `at`.
+@tier(embedded)
+@no_alloc
+fn read_nf9_templates(var c: IpfixCollector, session: Int, domain: Int, now: Int,
+                      var m: Vec[u8; 1500], at: Int, options: Bool)
+    var pos = at + ipfixmsg.IPFIX_SET_HEADER_LEN
+    let end = at + ipfixmsg.set_length(var m, at)
+    var live = true
+    for _ in 0..375
+        if live and pos + 4 <= end
+            let tid = ipfixmsg.u16_at(var m, pos)
+            var count = 0
+            var scope = 0
+            var head = 4
+            if options
+                head = 6
+                scope = ipfixmsg.u16_at(var m, pos + 2) / 4
+                count = scope + ipfixmsg.u16_at(var m, pos + 4) / 4
+            else
+                count = ipfixmsg.u16_at(var m, pos + 2)
+            if pos + head + count * 4 > end
+                live = false
+            elif tid < ipfixmsg.IPFIX_SET_DATA_MIN or count == 0 or options and scope < 1
+                c.dropped = c.dropped + 1
+                pos = pos + head + count * 4
+            else
+                let _kept = store(var c,
+                    session,
+                    domain,
+                    ipfixmsg.NF9_VERSION,
+                    tid,
+                    options,
+                    scope,
+                    count,
+                    now,
+                    var m,
+                    pos + head)
+                pos = pos + head + count * 4
+        else
+            live = false
+
+// Take the templates and withdrawals of a message into the table, in the
+// order they appear.
+//
+// `session` is the caller's name for the exporter's transport session,
+// `transport` one of `IPFIX_TRANSPORT_*`, and `now` the caller's clock,
+// kept with each template for `collector_expire`.  Data sets are not
+// read here: walk them with `data_template` and `record_first`.  A
+// NetFlow version 5 datagram has no templates and takes nothing.  Answers
+// the fault of `ipfixmsg.validate`, `IPFIX_FAULT_NONE` for a message
+// that was taken.
+pub @tier(embedded)
+@no_alloc
+fn collector_receive(var c: IpfixCollector, session: Int, transport: Int, now: Int,
+                     var m: Vec[u8; 1500]) -> Int
+    let fault = ipfixmsg.validate(var m)
+    if fault != ipfixmsg.IPFIX_FAULT_NONE
+        return fault
+    let v = ipfixmsg.version(var m)
+    let domain = ipfixmsg.domain(var m)
+    var at = ipfixmsg.first_set(var m)
+    for _ in 0..375
+        if at >= 0
+            let id = ipfixmsg.set_id(var m, at)
+            if v == ipfixmsg.IPFIX_VERSION
+                if id == ipfixmsg.IPFIX_SET_TEMPLATE
+                    read_ipfix_templates(var c, session, domain, transport, now, var m, at, false)
+                elif id == ipfixmsg.IPFIX_SET_OPTIONS_TEMPLATE
+                    read_ipfix_templates(var c, session, domain, transport, now, var m, at, true)
+            else
+                if id == ipfixmsg.NF9_SET_TEMPLATE
+                    read_nf9_templates(var c, session, domain, now, var m, at, false)
+                elif id == ipfixmsg.NF9_SET_OPTIONS_TEMPLATE
+                    read_nf9_templates(var c, session, domain, now, var m, at, true)
+            at = ipfixmsg.next_set(var m, at)
+    ipfixmsg.IPFIX_FAULT_NONE
+
+// Forget the templates of `session` that were last defined or refreshed
+// more than `max_age` before `now`, as section 8.4 asks a collector to do
+// for UDP.  Answers how many were forgotten.
+pub @tier(embedded)
+@no_alloc
+fn collector_expire(var c: IpfixCollector, now: Int, max_age: Int) -> Int
+    var n = 0
+    for i in 0..IPFIX_MAX_TEMPLATES
+        if c.templates[i].used and now - c.templates[i].last_seen > max_age
+            free_slot(var c, i)
+            n = n + 1
+    n
+
+// Forget every template of `session`, as the end of a TCP or SCTP
+// transport session does (section 8.1).  Answers how many were forgotten.
+pub @tier(embedded)
+@no_alloc
+fn collector_end_session(var c: IpfixCollector, session: Int) -> Int
+    var n = 0
+    for i in 0..IPFIX_MAX_TEMPLATES
+        if c.templates[i].used and c.templates[i].session == session
+            free_slot(var c, i)
+            n = n + 1
+    n
+
+// ── Data sets ───────────────────────────────────────────────────────
+
+// The slot of the template that describes the data set at `set_at` of a
+// message from `session`, or -1 when the set is not a data set or the
+// collector does not hold its template.
+pub @tier(embedded)
+@no_alloc
+fn data_template(var c: IpfixCollector, session: Int, var m: Vec[u8; 1500], set_at: Int) -> Int
+    let id = ipfixmsg.set_id(var m, set_at)
+    if id < ipfixmsg.IPFIX_SET_DATA_MIN or set_at < 0
+        -1
+    else
+        collector_find(var c, session, ipfixmsg.domain(var m), ipfixmsg.version(var m), id)
+
+// The end of the set at `set_at`.
+@tier(embedded)
+@no_alloc
+fn set_end(var m: Vec[u8; 1500], set_at: Int) -> Int
+    set_at + ipfixmsg.set_length(var m, set_at)
+
+// The offset of the first record of the data set at `set_at`, described
+// by the template in slot `idx`, or -1 when the set holds no record.
+pub @tier(embedded)
+@no_alloc
+fn record_first(var m: Vec[u8; 1500], var c: IpfixCollector, idx: Int, set_at: Int) -> Int
+    let start = set_at + ipfixmsg.IPFIX_SET_HEADER_LEN
+    if idx < 0 or start + c.templates[idx].min_len > set_end(var m, set_at)
+        -1
+    else
+        start
+
+// The span of field `f` of the record at `rec` in the data set at
+// `set_at`: where its bytes are, a variable-length prefix skipped, and
+// how many.  The offset is -1 when the field does not exist or the record
+// runs past the set.  Fields that precede `f` are walked, a variable-length
+// field with the one-byte length of section 7, or the three-byte form
+// that starts with 255.
+pub @tier(embedded)
+@no_alloc
+fn field_span(var m: Vec[u8; 1500], var c: IpfixCollector, idx: Int, set_at: Int, rec: Int,
+              f: Int) -> ipfixmsg.IpfixSpan
+    let end = set_end(var m, set_at)
+    var pos = rec
+    var span = ipfixmsg.IpfixSpan { at: -1, len: 0 }
+    var live = idx >= 0 and f >= 0 and f < c.templates[idx].count and f < ipfixmsg.IPFIX_MAX_FIELDS and rec >= 0
+    for k in 0..ipfixmsg.IPFIX_MAX_FIELDS
+        if live and k < c.templates[idx].fields.len()
+            var size = c.templates[idx].fields[k].length as Int
+            var skip = 0
+            if size == ipfixmsg.IPFIX_VARLEN
+                size = ipfixmsg.u8_at(var m, pos)
+                skip = 1
+                if size == 255
+                    size = ipfixmsg.u16_at(var m, pos + 1)
+                    skip = 3
+            if pos + skip + size > end
+                live = false
+            elif k == f
+                span = ipfixmsg.IpfixSpan { at: pos + skip, len: size }
+                live = false
+            else
+                pos = pos + skip + size
+        else
+            live = false
+    span
+
+// The length in bytes of the record at `rec`, or -1 when a field runs
+// past the set.
+pub @tier(embedded)
+@no_alloc
+fn record_size(var m: Vec[u8; 1500], var c: IpfixCollector, idx: Int, set_at: Int, rec: Int) -> Int
+    let n = c.templates[idx].fields.len()
+    let end = set_end(var m, set_at)
+    var pos = rec
+    var ok = rec >= 0 and n == c.templates[idx].count
+    for k in 0..ipfixmsg.IPFIX_MAX_FIELDS
+        if ok and k < n
+            var size = c.templates[idx].fields[k].length as Int
+            var skip = 0
+            if size == ipfixmsg.IPFIX_VARLEN
+                size = ipfixmsg.u8_at(var m, pos)
+                skip = 1
+                if size == 255
+                    size = ipfixmsg.u16_at(var m, pos + 1)
+                    skip = 3
+            if pos + skip + size > end
+                ok = false
+            else
+                pos = pos + skip + size
+    if ok
+        pos - rec
+    else
+        -1
+
+// The offset of the record after the one at `rec`, or -1 when this is
+// the last: when what is left of the set is shorter than the shortest
+// record, it is padding (section 3.3.1), and so is a record that runs
+// past the set.
+pub @tier(embedded)
+@no_alloc
+fn record_next(var m: Vec[u8; 1500], var c: IpfixCollector, idx: Int, set_at: Int, rec: Int) -> Int
+    let size = record_size(var m, var c, idx, set_at, rec)
+    if size < 0
+        -1
+    elif rec + size + c.templates[idx].min_len > set_end(var m, set_at)
+        -1
+    else
+        rec + size
+
+// How many records the data set holds, padding not counted.
+pub @tier(embedded)
+@no_alloc
+fn record_count(var m: Vec[u8; 1500], var c: IpfixCollector, idx: Int, set_at: Int) -> Int
+    var n = 0
+    var rec = record_first(var m, var c, idx, set_at)
+    for _ in 0..1500
+        if rec >= 0
+            n = n + 1
+            rec = record_next(var m, var c, idx, set_at, rec)
+    n
+
+// Field `f` of the record at `rec`, decoded by the type of its element
+// (RFC 7012): the registry's type for an IANA element, octetArray for an
+// enterprise one.  The value has `ok` false when the field does not exist
+// or its length does not suit its type.
+pub @tier(embedded)
+@no_alloc
+fn field_value(var m: Vec[u8; 1500], var c: IpfixCollector, idx: Int, set_at: Int, rec: Int,
+               f: Int) -> ipfixie.IpfixValue
+    let span = field_span(var m, var c, idx, set_at, rec, f)
+    if span.at < 0
+        ipfixie.IpfixValue { kind: ipfixie.IPFIX_T_OCTETS,
+            ok: false,
+            u: 0,
+            hi: 0,
+            lo: 0,
+            f: 0.0,
+            at: -1,
+            len: 0 }
+    else
+        ipfixie.decode_value(var m, span.at, span.len, template_field_type(var c, idx, f))

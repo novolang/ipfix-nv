@@ -1,0 +1,192 @@
+// nfv5.nv — the NetFlow version 5 export datagram: a 24-byte header and
+// up to 30 records of 48 bytes, with no template.  The layout is the one
+// Cisco documents for NetFlow version 5, and the one every collector
+// since has read.
+//
+// Every function is `@tier(embedded)` and `@no_alloc`.  A datagram is the
+// `Vec[u8; 1500]` the other modules use; 30 records and the header are
+// 1464 bytes, which fits.
+//
+// An address is an `Int` holding the four octets, most significant first:
+// 192.0.2.1 is `0xC0000201`.
+
+use ipfixmsg
+
+// One flow record of version 5.
+pub @value
+struct Nf5Record
+    src: Int
+    dst: Int
+    nexthop: Int
+    // The SNMP index of the input and output interfaces.
+    input: Int
+    output: Int
+    // Packets and octets in the flow.
+    packets: Int
+    octets: Int
+    // The system uptime in milliseconds at the first and last packet.
+    first: Int
+    last: Int
+    srcport: Int
+    dstport: Int
+    // The cumulative OR of the TCP flags.
+    tcp_flags: Int
+    protocol: Int
+    tos: Int
+    src_as: Int
+    dst_as: Int
+    src_mask: Int
+    dst_mask: Int
+
+// The number of records in the header.
+pub @tier(embedded)
+@no_alloc
+fn nf5_count(var m: Vec[u8; 1500]) -> Int
+    ipfixmsg.u16_at(var m, 2)
+
+// The system uptime in milliseconds at the time of export.
+pub @tier(embedded)
+@no_alloc
+fn nf5_sys_uptime(var m: Vec[u8; 1500]) -> Int
+    ipfixmsg.u32_at(var m, 4)
+
+// Seconds since 1970 at the time of export.
+pub @tier(embedded)
+@no_alloc
+fn nf5_unix_secs(var m: Vec[u8; 1500]) -> Int
+    ipfixmsg.u32_at(var m, 8)
+
+// Residual nanoseconds since 1970.
+pub @tier(embedded)
+@no_alloc
+fn nf5_unix_nsecs(var m: Vec[u8; 1500]) -> Int
+    ipfixmsg.u32_at(var m, 12)
+
+// How many flows the exporter saw before this datagram.
+pub @tier(embedded)
+@no_alloc
+fn nf5_sequence(var m: Vec[u8; 1500]) -> Int
+    ipfixmsg.u32_at(var m, 16)
+
+// The type of the flow-switching engine: 0 for a router's route
+// processor.
+pub @tier(embedded)
+@no_alloc
+fn nf5_engine_type(var m: Vec[u8; 1500]) -> Int
+    ipfixmsg.u8_at(var m, 20)
+
+// The slot number of the flow-switching engine.
+pub @tier(embedded)
+@no_alloc
+fn nf5_engine_id(var m: Vec[u8; 1500]) -> Int
+    ipfixmsg.u8_at(var m, 21)
+
+// The sampling mode: the top two bits of the sampling field.
+pub @tier(embedded)
+@no_alloc
+fn nf5_sampling_mode(var m: Vec[u8; 1500]) -> Int
+    ipfixmsg.u16_at(var m, 22) >> 14
+
+// The sampling interval: the low fourteen bits of the sampling field.
+pub @tier(embedded)
+@no_alloc
+fn nf5_sampling_interval(var m: Vec[u8; 1500]) -> Int
+    ipfixmsg.u16_at(var m, 22) & 0x3FFF
+
+// Record `i` of the datagram, counting from 0.  A record the datagram does
+// not hold reads as zeros.
+pub @tier(embedded)
+@no_alloc
+fn nf5_record(var m: Vec[u8; 1500], i: Int) -> Nf5Record
+    let at = ipfixmsg.NF5_HEADER_LEN + i * ipfixmsg.NF5_RECORD_LEN
+    Nf5Record { src: ipfixmsg.u32_at(var m, at),
+        dst: ipfixmsg.u32_at(var m, at + 4),
+        nexthop: ipfixmsg.u32_at(var m, at + 8),
+        input: ipfixmsg.u16_at(var m, at + 12),
+        output: ipfixmsg.u16_at(var m, at + 14),
+        packets: ipfixmsg.u32_at(var m, at + 16),
+        octets: ipfixmsg.u32_at(var m, at + 20),
+        first: ipfixmsg.u32_at(var m, at + 24),
+        last: ipfixmsg.u32_at(var m, at + 28),
+        srcport: ipfixmsg.u16_at(var m, at + 32),
+        dstport: ipfixmsg.u16_at(var m, at + 34),
+        tcp_flags: ipfixmsg.u8_at(var m, at + 37),
+        protocol: ipfixmsg.u8_at(var m, at + 38),
+        tos: ipfixmsg.u8_at(var m, at + 39),
+        src_as: ipfixmsg.u16_at(var m, at + 40),
+        dst_as: ipfixmsg.u16_at(var m, at + 42),
+        src_mask: ipfixmsg.u8_at(var m, at + 44),
+        dst_mask: ipfixmsg.u8_at(var m, at + 45) }
+
+// Append one byte.  A datagram is built within the 1464 bytes that fit
+// 30 records, so the buffer is never full here.
+@tier(embedded)
+@no_alloc
+fn put8(var out: Vec[u8; 1500], v: Int)
+    let _p = out.push((v & 255) as u8)
+
+// Append a 16-bit number, big-endian.
+@tier(embedded)
+@no_alloc
+fn put16(var out: Vec[u8; 1500], v: Int)
+    put8(var out, v >> 8)
+    put8(var out, v)
+
+// Append a 32-bit number, big-endian.
+@tier(embedded)
+@no_alloc
+fn put32(var out: Vec[u8; 1500], v: Int)
+    put16(var out, v >> 16)
+    put16(var out, v)
+
+// Start a datagram: clear the buffer and write the header with a record
+// count of zero.  `sampling` is the mode in its top two bits and the
+// interval in the low fourteen.
+pub @tier(embedded)
+@no_alloc
+fn nf5_begin(var out: Vec[u8; 1500], uptime: Int, secs: Int, nsecs: Int, sequence: Int,
+             engine_type: Int, engine_id: Int, sampling: Int)
+    out.clear()
+    put16(var out, ipfixmsg.NF5_VERSION)
+    put16(var out, 0)
+    put32(var out, uptime)
+    put32(var out, secs)
+    put32(var out, nsecs)
+    put32(var out, sequence)
+    put8(var out, engine_type)
+    put8(var out, engine_id)
+    put16(var out, sampling)
+
+// Append one record and count it in the header.  Answers false, and
+// writes nothing, when the datagram already holds 30 records or is not a
+// datagram `nf5_begin` and this function built.
+pub @tier(embedded)
+@no_alloc
+fn nf5_put_record(var out: Vec[u8; 1500], r: Nf5Record) -> Bool
+    let n = ipfixmsg.u16_at(var out, 2)
+    if out.len() != ipfixmsg.NF5_HEADER_LEN + n * ipfixmsg.NF5_RECORD_LEN or n >= ipfixmsg.NF5_MAX_RECORDS
+        false
+    else
+        put32(var out, r.src)
+        put32(var out, r.dst)
+        put32(var out, r.nexthop)
+        put16(var out, r.input)
+        put16(var out, r.output)
+        put32(var out, r.packets)
+        put32(var out, r.octets)
+        put32(var out, r.first)
+        put32(var out, r.last)
+        put16(var out, r.srcport)
+        put16(var out, r.dstport)
+        put8(var out, 0)
+        put8(var out, r.tcp_flags)
+        put8(var out, r.protocol)
+        put8(var out, r.tos)
+        put16(var out, r.src_as)
+        put16(var out, r.dst_as)
+        put8(var out, r.src_mask)
+        put8(var out, r.dst_mask)
+        put16(var out, 0)
+        out[2] = (((n + 1) >> 8) & 255) as u8
+        out[3] = ((n + 1) & 255) as u8
+        true

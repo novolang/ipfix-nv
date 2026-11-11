@@ -1,0 +1,374 @@
+// ipfixmsg.nv — the export message of IPFIX (RFC 7011 section 3), of
+// NetFlow version 9 (RFC 3954 section 5) and of NetFlow version 5, as
+// bytes in a buffer the caller owns: the three headers, the walk over
+// the sets of a message, and the field specifier of a template.
+//
+// Every function is `@tier(embedded)` and `@no_alloc`.  A message is a
+// `Vec[u8; 1500]`, the size of an Ethernet payload, held in the caller's
+// frame.  Nothing here allocates, reads a clock or performs input or
+// output.  A message from a stream transport that is longer than the
+// buffer is not accepted by this package: the caller drops it.
+//
+// A reader that is handed a position outside the message answers a value
+// that cannot be a field (-1 for an offset, 0 for a number) and never
+// faults, so a message cut anywhere is read without a check from the
+// caller.
+
+// ── Sizes and numbers the formats fix ───────────────────────────────
+
+// The buffer a message is built in and read from.
+pub const IPFIX_MESSAGE_MAX = 1500
+
+// The version number in an IPFIX message header (RFC 7011 section 3.1).
+pub const IPFIX_VERSION = 10
+
+// The length of the IPFIX message header: version, length, export time,
+// sequence number and observation domain.
+pub const IPFIX_HEADER_LEN = 16
+
+// The length of the header of a set: its identifier and its length.
+pub const IPFIX_SET_HEADER_LEN = 4
+
+// The set identifier of a Template Set.
+pub const IPFIX_SET_TEMPLATE = 2
+
+// The set identifier of an Options Template Set.
+pub const IPFIX_SET_OPTIONS_TEMPLATE = 3
+
+// The smallest set identifier that names a template, and so holds data.
+pub const IPFIX_SET_DATA_MIN = 256
+
+// The field length that marks a field of variable length (section 7).
+pub const IPFIX_VARLEN = 65535
+
+// The bit of a field specifier's identifier that says an enterprise
+// number follows it.
+pub const IPFIX_ENTERPRISE_BIT = 0x8000
+
+// The version number in a NetFlow version 9 header.
+pub const NF9_VERSION = 9
+
+// The length of the NetFlow version 9 header: version, count, system
+// uptime, UNIX seconds, sequence number and source identifier.
+pub const NF9_HEADER_LEN = 20
+
+// The flowset identifier of a version 9 Template FlowSet.
+pub const NF9_SET_TEMPLATE = 0
+
+// The flowset identifier of a version 9 Options Template FlowSet.
+pub const NF9_SET_OPTIONS_TEMPLATE = 1
+
+// The version number in a NetFlow version 5 header.
+pub const NF5_VERSION = 5
+
+// The length of the NetFlow version 5 header.
+pub const NF5_HEADER_LEN = 24
+
+// The length of a NetFlow version 5 flow record.
+pub const NF5_RECORD_LEN = 48
+
+// The most records a version 5 datagram carries.
+pub const NF5_MAX_RECORDS = 30
+
+// How many fields a template of this package holds.
+pub const IPFIX_MAX_FIELDS = 24
+
+// ── Faults ──────────────────────────────────────────────────────────
+
+// A message that can be used.
+pub const IPFIX_FAULT_NONE = 0
+// Fewer bytes than the header of its version.
+pub const IPFIX_FAULT_SHORT = 1
+// A version that is not 5, 9 or 10.
+pub const IPFIX_FAULT_VERSION = 2
+// An IPFIX length field that is not the length of the message, or a
+// version 5 record count that does not fit the message.
+pub const IPFIX_FAULT_LENGTH = 3
+// A set whose length is under four bytes or runs past the message, or
+// sets that do not end where the message does.
+pub const IPFIX_FAULT_SET = 4
+
+// The words for a fault, for a log line.
+pub @tier(embedded)
+@no_alloc
+fn fault_name(fault: Int) -> Str
+    if fault == IPFIX_FAULT_NONE
+        "no fault"
+    elif fault == IPFIX_FAULT_SHORT
+        "the message is shorter than its header"
+    elif fault == IPFIX_FAULT_VERSION
+        "the version is not 5, 9 or 10"
+    elif fault == IPFIX_FAULT_LENGTH
+        "the length field is not the length of the message"
+    elif fault == IPFIX_FAULT_SET
+        "a set runs past the end of the message or is shorter than its header"
+    else
+        "unknown fault"
+
+// ── Reading ─────────────────────────────────────────────────────────
+
+// The byte at `at`, or 0 when the message does not reach it.
+pub @tier(embedded)
+@no_alloc
+fn u8_at(var m: Vec[u8; 1500], at: Int) -> Int
+    if at < 0 or at >= m.len()
+        0
+    else
+        m[at] as Int
+
+// The 16-bit number at `at`, big-endian.
+pub @tier(embedded)
+@no_alloc
+fn u16_at(var m: Vec[u8; 1500], at: Int) -> Int
+    (u8_at(var m, at) << 8) | u8_at(var m, at + 1)
+
+// The 32-bit number at `at`, big-endian.
+pub @tier(embedded)
+@no_alloc
+fn u32_at(var m: Vec[u8; 1500], at: Int) -> Int
+    (u16_at(var m, at) << 16) | u16_at(var m, at + 2)
+
+// The version field, the first two bytes: 10 for IPFIX, 9 and 5 for
+// NetFlow.
+pub @tier(embedded)
+@no_alloc
+fn version(var m: Vec[u8; 1500]) -> Int
+    u16_at(var m, 0)
+
+// The length field of an IPFIX message: the whole message in bytes.
+pub @tier(embedded)
+@no_alloc
+fn ipfix_length(var m: Vec[u8; 1500]) -> Int
+    u16_at(var m, 2)
+
+// The export time of an IPFIX message: seconds since 1 January 1970 UTC
+// at which the message left the exporter.
+pub @tier(embedded)
+@no_alloc
+fn ipfix_export_time(var m: Vec[u8; 1500]) -> Int
+    u32_at(var m, 4)
+
+// The sequence number of an IPFIX message: how many data records the
+// exporter sent in the transport session before this message (section
+// 3.1).
+pub @tier(embedded)
+@no_alloc
+fn ipfix_sequence(var m: Vec[u8; 1500]) -> Int
+    u32_at(var m, 8)
+
+// The observation domain identifier of an IPFIX message.
+pub @tier(embedded)
+@no_alloc
+fn ipfix_domain(var m: Vec[u8; 1500]) -> Int
+    u32_at(var m, 12)
+
+// The count field of a NetFlow version 9 header: the number of records
+// of all kinds, templates included, that follow.
+pub @tier(embedded)
+@no_alloc
+fn nf9_count(var m: Vec[u8; 1500]) -> Int
+    u16_at(var m, 2)
+
+// The system uptime of a version 9 header, in milliseconds.
+pub @tier(embedded)
+@no_alloc
+fn nf9_sys_uptime(var m: Vec[u8; 1500]) -> Int
+    u32_at(var m, 4)
+
+// The UNIX seconds of a version 9 header.
+pub @tier(embedded)
+@no_alloc
+fn nf9_unix_secs(var m: Vec[u8; 1500]) -> Int
+    u32_at(var m, 8)
+
+// The sequence number of a version 9 header: how many export packets the
+// exporter sent before this one.  Section 5.1 counts packets, where IPFIX
+// counts data records.
+pub @tier(embedded)
+@no_alloc
+fn nf9_sequence(var m: Vec[u8; 1500]) -> Int
+    u32_at(var m, 12)
+
+// The source identifier of a version 9 header, which plays the part of
+// the observation domain.
+pub @tier(embedded)
+@no_alloc
+fn nf9_source_id(var m: Vec[u8; 1500]) -> Int
+    u32_at(var m, 16)
+
+// The length of the header of the message's version, or 0 for a version
+// this package does not read.
+pub @tier(embedded)
+@no_alloc
+fn header_len(var m: Vec[u8; 1500]) -> Int
+    let v = version(var m)
+    if v == IPFIX_VERSION
+        IPFIX_HEADER_LEN
+    elif v == NF9_VERSION
+        NF9_HEADER_LEN
+    elif v == NF5_VERSION
+        NF5_HEADER_LEN
+    else
+        0
+
+// The observation domain a message belongs to: the IPFIX domain, or the
+// version 9 source identifier.  A version 5 datagram has none and answers
+// the engine type and engine identifier packed in two bytes.
+pub @tier(embedded)
+@no_alloc
+fn domain(var m: Vec[u8; 1500]) -> Int
+    let v = version(var m)
+    if v == IPFIX_VERSION
+        ipfix_domain(var m)
+    elif v == NF9_VERSION
+        nf9_source_id(var m)
+    else
+        u16_at(var m, 20)
+
+// ── Sets ────────────────────────────────────────────────────────────
+
+// The offset of the first set of an IPFIX or version 9 message, or -1
+// when the message has no room for one.
+pub @tier(embedded)
+@no_alloc
+fn first_set(var m: Vec[u8; 1500]) -> Int
+    let v = version(var m)
+    if v != IPFIX_VERSION and v != NF9_VERSION
+        -1
+    elif header_len(var m) + IPFIX_SET_HEADER_LEN > m.len()
+        -1
+    else
+        header_len(var m)
+
+// The identifier of the set at `at`.
+pub @tier(embedded)
+@no_alloc
+fn set_id(var m: Vec[u8; 1500], at: Int) -> Int
+    u16_at(var m, at)
+
+// The length of the set at `at`, its header included.
+pub @tier(embedded)
+@no_alloc
+fn set_length(var m: Vec[u8; 1500], at: Int) -> Int
+    u16_at(var m, at + 2)
+
+// The offset of the set after the one at `at`, or -1 when this is the
+// last, or when the set at `at` is shorter than its header or runs past
+// the end of the message.
+pub @tier(embedded)
+@no_alloc
+fn next_set(var m: Vec[u8; 1500], at: Int) -> Int
+    let len = set_length(var m, at)
+    if at < 0 or len < IPFIX_SET_HEADER_LEN or at + len > m.len()
+        -1
+    elif at + len + IPFIX_SET_HEADER_LEN > m.len()
+        -1
+    else
+        at + len
+
+// How many sets the message holds, counted until one is malformed.
+pub @tier(embedded)
+@no_alloc
+fn set_count(var m: Vec[u8; 1500]) -> Int
+    var n = 0
+    var at = first_set(var m)
+    for _ in 0..375
+        if at >= 0
+            if set_length(var m, at) >= IPFIX_SET_HEADER_LEN and at + set_length(var m, at) <= m.len()
+                n = n + 1
+                at = next_set(var m, at)
+            else
+                at = -1
+    n
+
+// Whether the sets of an IPFIX or version 9 message tile the bytes after
+// the header exactly: each at least four bytes long, none past the end,
+// the last ending where the message does.
+@tier(embedded)
+@no_alloc
+fn sets_tile(var m: Vec[u8; 1500]) -> Bool
+    var pos = header_len(var m)
+    var ok = true
+    var live = true
+    for _ in 0..375
+        if live and pos < m.len()
+            let len = set_length(var m, pos)
+            if pos + IPFIX_SET_HEADER_LEN > m.len() or len < IPFIX_SET_HEADER_LEN or pos + len > m.len()
+                ok = false
+                live = false
+            else
+                pos = pos + len
+        else
+            live = false
+    ok
+
+// Whether a received message can be used, and if not, why: one of the
+// `IPFIX_FAULT_*` numbers.  An IPFIX message must have a length field
+// equal to its length and sets that tile it; a version 9 message must
+// have sets that tile it; a version 5 datagram must hold the records its
+// count says.
+pub @tier(embedded)
+@no_alloc
+fn validate(var m: Vec[u8; 1500]) -> Int
+    let v = version(var m)
+    if m.len() < 2
+        IPFIX_FAULT_SHORT
+    elif v != IPFIX_VERSION and v != NF9_VERSION and v != NF5_VERSION
+        IPFIX_FAULT_VERSION
+    elif m.len() < header_len(var m)
+        IPFIX_FAULT_SHORT
+    elif v == IPFIX_VERSION and ipfix_length(var m) != m.len()
+        IPFIX_FAULT_LENGTH
+    elif v == NF5_VERSION and NF5_HEADER_LEN + u16_at(var m, 2) * NF5_RECORD_LEN != m.len()
+        IPFIX_FAULT_LENGTH
+    elif v != NF5_VERSION and not sets_tile(var m)
+        IPFIX_FAULT_SET
+    else
+        IPFIX_FAULT_NONE
+
+// ── Field specifiers ────────────────────────────────────────────────
+
+// A field specifier of a template (RFC 7011 section 3.2): the identifier
+// of an information element, the number of the enterprise that defines
+// it (0 for an element of the IANA registry) and the length of the field
+// in a data record (`IPFIX_VARLEN` for a variable-length field).
+pub @value
+struct IpfixField
+    id: u16
+    length: u16
+    enterprise: u32
+
+// A field specifier from its three parts.
+pub @tier(embedded)
+@no_alloc
+fn field(id: Int, length: Int, enterprise: Int) -> IpfixField
+    IpfixField { id: (id & 0x7FFF) as u16,
+        length: (length & 0xFFFF) as u16,
+        enterprise: (enterprise & 0xFFFFFFFF) as u32 }
+
+// The length of the field specifier at `at` on the wire: 4 bytes, or 8
+// when its enterprise bit is set.
+pub @tier(embedded)
+@no_alloc
+fn field_wire_len(var m: Vec[u8; 1500], at: Int) -> Int
+    if (u16_at(var m, at) & IPFIX_ENTERPRISE_BIT) != 0
+        8
+    else
+        4
+
+// The field specifier at `at`, read from the wire.  A specifier cut off
+// by the end of the message reads as zeros.
+pub @tier(embedded)
+@no_alloc
+fn read_field(var m: Vec[u8; 1500], at: Int) -> IpfixField
+    var ent = 0
+    if (u16_at(var m, at) & IPFIX_ENTERPRISE_BIT) != 0
+        ent = u32_at(var m, at + 4)
+    field(u16_at(var m, at), u16_at(var m, at + 2), ent)
+
+// Where some bytes lie in a message: the offset of the first and how
+// many there are.  An offset of -1 says there are none.
+pub @value
+struct IpfixSpan
+    at: Int
+    len: Int

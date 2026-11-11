@@ -1,0 +1,223 @@
+// ipfixexp.nv — the exporting process: an IPFIX message built set by set
+// in a buffer the caller owns, with the sequence number of RFC 7011
+// section 3.1 kept across messages.
+//
+// Every function is `@tier(embedded)` and `@no_alloc`.  Nothing here
+// sends: the caller writes the finished message to a UDP socket, a TCP
+// connection or an SCTP association.  The exporter does not decide when
+// to repeat templates; over UDP section 8.4 asks for it at a regular
+// interval, and that is the caller's clock.
+//
+// A message is built in this order:
+//
+//   exporter_begin(ex, out, time)
+//   open_set(out, 2)  put_template(out, ...)  close_set(out, set, false)
+//   open_set(out, 256)  <fields of record 1>  end_record(ex)  <fields of record 2>  end_record(ex)  close_set(out, set, true)
+//   exporter_end(ex, out)
+//
+// A writer answers false when the buffer is full, and then the message
+// built so far is incomplete and must be discarded.
+
+use ipfixmsg
+
+// The state of one exporter, for one observation domain and one
+// transport session.
+pub @value
+struct IpfixExporter
+    domain: Int
+    // The sequence number of the next message: the data records sent
+    // before it.
+    sequence: Int
+    // The data records in the message being built.
+    records: Int
+
+// An exporter for the observation domain `domain`, whose first message
+// has the sequence number `first_sequence`, usually 0.
+pub @tier(embedded)
+@no_alloc
+fn exporter_new(domain: Int, first_sequence: Int) -> IpfixExporter
+    IpfixExporter { domain: domain & 0xFFFFFFFF, sequence: first_sequence & 0xFFFFFFFF, records: 0 }
+
+// The sequence number the next message will carry.
+pub @tier(embedded)
+@no_alloc
+fn exporter_sequence(var ex: IpfixExporter) -> Int
+    ex.sequence
+
+// Append one byte.
+pub @tier(embedded)
+@no_alloc
+fn put_u8(var out: Vec[u8; 1500], v: Int) -> Bool
+    match out.push((v & 255) as u8)
+        Ok(_)  => true
+        Err(_) => false
+
+// Append a 16-bit number, big-endian.
+pub @tier(embedded)
+@no_alloc
+fn put_u16(var out: Vec[u8; 1500], v: Int) -> Bool
+    put_u8(var out, v >> 8) and put_u8(var out, v)
+
+// Append a 32-bit number, big-endian.
+pub @tier(embedded)
+@no_alloc
+fn put_u32(var out: Vec[u8; 1500], v: Int) -> Bool
+    put_u16(var out, v >> 16) and put_u16(var out, v)
+
+// Append a 64-bit number, big-endian; a negative `v` writes its
+// two's-complement bits, which is how an unsigned64 above 2^63 is written.
+pub @tier(embedded)
+@no_alloc
+fn put_u64(var out: Vec[u8; 1500], v: Int) -> Bool
+    put_u32(var out, v >> 32) and put_u32(var out, v)
+
+// Append a number in `len` bytes, 1 to 8, for a field the template gives
+// a reduced size (RFC 7011 section 6.2).  The high bytes of `v` that do
+// not fit are dropped.
+pub @tier(embedded)
+@no_alloc
+fn put_uint(var out: Vec[u8; 1500], v: Int, len: Int) -> Bool
+    var ok = len >= 1 and len <= 8
+    for i in 0..len
+        ok = ok and put_u8(var out, v >> (8 * (len - 1 - i)))
+    ok
+
+// Append the bytes of `data`, which may be empty.
+pub @tier(embedded)
+@no_alloc
+fn put_bytes(var out: Vec[u8; 1500], var data: Vec[u8; 128]) -> Bool
+    var ok = true
+    for i in 0..data.len()
+        ok = ok and put_u8(var out, data[i] as Int)
+    ok
+
+// Append the length that precedes a variable-length field (section 7): one
+// byte for a length under 255, and 255 and two bytes for a longer one.
+pub @tier(embedded)
+@no_alloc
+fn put_varlen_prefix(var out: Vec[u8; 1500], len: Int) -> Bool
+    if len < 255
+        put_u8(var out, len)
+    else
+        put_u8(var out, 255) and put_u16(var out, len)
+
+// Append a variable-length field: its length prefix and its bytes.
+pub @tier(embedded)
+@no_alloc
+fn put_varlen(var out: Vec[u8; 1500], var data: Vec[u8; 128]) -> Bool
+    put_varlen_prefix(var out, data.len()) and put_bytes(var out, var data)
+
+// Start a message: clear the buffer and write the header with a length
+// of zero, the export time in seconds since 1970, the sequence number
+// of this message and the observation domain.
+pub @tier(embedded)
+@no_alloc
+fn exporter_begin(var ex: IpfixExporter, var out: Vec[u8; 1500], export_time: Int) -> Bool
+    out.clear()
+    ex.records = 0
+    put_u16(var out, ipfixmsg.IPFIX_VERSION) and put_u16(var out, 0) and put_u32(var out, export_time)
+        and put_u32(var out, ex.sequence) and put_u32(var out, ex.domain)
+
+// Finish the message: write its length into the header and add the data
+// records it holds to the sequence number, which wraps at 2^32.  The
+// buffer holds 1500 bytes, which the 16 bits of the length field always
+// carry.  Answers false when no header was begun, and then the sequence
+// number does not move.
+pub @tier(embedded)
+@no_alloc
+fn exporter_end(var ex: IpfixExporter, var out: Vec[u8; 1500]) -> Bool
+    if out.len() < ipfixmsg.IPFIX_HEADER_LEN
+        false
+    else
+        out[2] = ((out.len() >> 8) & 255) as u8
+        out[3] = (out.len() & 255) as u8
+        ex.sequence = (ex.sequence + ex.records) & 0xFFFFFFFF
+        ex.records = 0
+        true
+
+// Count one data record as written to the message in progress.
+pub @tier(embedded)
+@no_alloc
+fn end_record(var ex: IpfixExporter)
+    ex.records = ex.records + 1
+
+// Start a set with identifier `id`: 2 for a Template Set, 3 for an
+// Options Template Set, 256 or more for the data set of that template.
+// Answers the set's offset to pass to `close_set`, or -1 when the buffer
+// is full.
+pub @tier(embedded)
+@no_alloc
+fn open_set(var out: Vec[u8; 1500], id: Int) -> Int
+    let at = out.len()
+    if put_u16(var out, id) and put_u16(var out, 0)
+        at
+    else
+        -1
+
+// Finish the set opened at `at`: write its length.  With `pad` the set
+// is padded with zero bytes to a multiple of four (section 3.3.1), which
+// keeps the next set aligned; the padding is shorter than any record, so a
+// collector skips it.  Answers false for an offset `open_set` did not answer.
+pub @tier(embedded)
+@no_alloc
+fn close_set(var out: Vec[u8; 1500], at: Int, pad: Bool) -> Bool
+    var ok = at >= 0 and at + 4 <= out.len()
+    if ok and pad
+        for _ in 0..3
+            if out.len() % 4 != 0
+                ok = ok and put_u8(var out, 0)
+    if ok
+        let len = out.len() - at
+        out[at + 2] = ((len >> 8) & 255) as u8
+        out[at + 3] = (len & 255) as u8
+    ok
+
+// Append the field specifiers of `fields`, an enterprise number after
+// the identifier of each that has one.
+@tier(embedded)
+@no_alloc
+fn put_specs(var out: Vec[u8; 1500], var fields: Vec[IpfixField; 24]) -> Bool
+    var ok = true
+    for i in 0..fields.len()
+        let f = fields[i]
+        if f.enterprise != 0
+            ok = ok and put_u16(var out, f.id as Int | ipfixmsg.IPFIX_ENTERPRISE_BIT) and put_u16(var out, f.length as Int) and put_u32(var out, f.enterprise as Int)
+        else
+            ok = ok and put_u16(var out, f.id as Int) and put_u16(var out, f.length as Int)
+    ok
+
+// Append a Template Record to the Template Set that is open: the
+// template identifier (256 or more), the field count and the specifiers.
+pub @tier(embedded)
+@no_alloc
+fn put_template(var out: Vec[u8; 1500], tid: Int, var fields: Vec[IpfixField; 24]) -> Bool
+    put_u16(var out, tid) and put_u16(var out, fields.len()) and put_specs(var out, var fields)
+
+// Append an Options Template Record to the Options Template Set that is
+// open: the identifier, the field count, the scope field count and the
+// specifiers, the scope fields first.
+pub @tier(embedded)
+@no_alloc
+fn put_options_template(var out: Vec[u8; 1500], tid: Int, scope_count: Int,
+                        var fields: Vec[IpfixField; 24]) -> Bool
+    put_u16(var out, tid) and put_u16(var out, fields.len()) and put_u16(var out, scope_count) and put_specs(var out, var fields)
+
+// Append a Template Withdrawal for `tid` (section 8.1): the identifier
+// with a field count of zero, inside a Template Set or an Options Template
+// Set that is open.  Withdrawal applies to TCP and SCTP only.
+pub @tier(embedded)
+@no_alloc
+fn put_withdrawal(var out: Vec[u8; 1500], tid: Int) -> Bool
+    put_u16(var out, tid) and put_u16(var out, 0)
+
+// A whole set that withdraws every template (`options` false) or every
+// options template (`options` true) of the domain: set 2 or 3 holding the
+// template identifier 2 or 3 with a field count of zero.
+pub @tier(embedded)
+@no_alloc
+fn put_all_templates_withdrawal(var out: Vec[u8; 1500], options: Bool) -> Bool
+    var id = ipfixmsg.IPFIX_SET_TEMPLATE
+    if options
+        id = ipfixmsg.IPFIX_SET_OPTIONS_TEMPLATE
+    let at = open_set(var out, id)
+    put_withdrawal(var out, id) and close_set(var out, at, false)

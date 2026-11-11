@@ -1,0 +1,348 @@
+// ipfix_export_tests.nv — the exporting process: the messages of RFC 7011
+// appendix A rebuilt byte for byte, the sequence number rule of section
+// 3.1, template withdrawal, variable-length fields, and a round trip
+// through the collector.
+//
+// The expected bytes are the appendix's own examples, put in a message
+// header with the export time 1,700,000,000 and the domain 1.
+
+use std.test
+use std.bytes
+use std.str
+use ipfixmsg
+use ipfixexp
+use ipfixcol
+use ipfixie
+
+// A message from hexadecimal text.
+fn load(hex: Str) -> Vec[u8; 1500]
+    var m: Vec[u8; 1500] = Vec.new()
+    for b in bytes.to_byte_list(bytes.from_hex(hex) ?? bytes.zeros(0))
+        let _p = m.push(b)
+    m
+
+// Whether two messages hold the same bytes.
+fn same(var a: Vec[u8; 1500], var b: Vec[u8; 1500]) -> Bool
+    var eq = a.len() == b.len()
+    for i in 0..a.len()
+        if i < b.len() and a[i] != b[i]
+            eq = false
+    eq
+
+// The five fields of appendix A.2.1: sourceIPv4Address (8),
+// destinationIPv4Address (12), ipNextHopIPv4Address (15),
+// packetDeltaCount (2) and octetDeltaCount (1), each of 4 bytes.
+fn fields_256() -> Vec[IpfixField; 24]
+    var f: Vec[IpfixField; 24] = Vec.new()
+    for id in [8, 12, 15, 2, 1]
+        let _p = f.push(ipfixmsg.field(id, 4, 0))
+    f
+
+// One flow record of appendix A.3 into the open data set.
+fn put_flow(var ex: ipfixexp.IpfixExporter, var out: Vec[u8; 1500], src: Int, dst: Int, hop: Int,
+            packets: Int, octets: Int) -> Bool
+    let ok = ipfixexp.put_u32(var out, src) and ipfixexp.put_u32(var out, dst) and ipfixexp.put_u32(var out, hop)
+        and ipfixexp.put_u32(var out, packets) and ipfixexp.put_u32(var out, octets)
+    ipfixexp.end_record(var ex)
+    ok
+
+// The message of appendix A.2.1 and A.3: the template set and the data set
+// of three flows.
+fn build_a(var ex: ipfixexp.IpfixExporter, var out: Vec[u8; 1500]) -> Bool
+    var ok = ipfixexp.exporter_begin(var ex, var out, 1700000000)
+    let t = ipfixexp.open_set(var out, 2)
+    var f = fields_256()
+    ok = ok and ipfixexp.put_template(var out, 256, var f)
+    ok = ok and ipfixexp.close_set(var out, t, false)
+    let d = ipfixexp.open_set(var out, 256)
+    ok = ok and put_flow(var ex, var out, 0xC000020C, 0xC00002FE, 0xC0000201, 5009, 5344385)
+    ok = ok and put_flow(var ex, var out, 0xC000021B, 0xC0000217, 0xC0000202, 748, 388934)
+    ok = ok and put_flow(var ex, var out, 0xC0000238, 0xC0000241, 0xC0000203, 5, 6534)
+    ok = ok and ipfixexp.close_set(var out, d, true)
+    ok and ipfixexp.exporter_end(var ex, var out)
+
+@test
+fn test_the_exporter_builds_the_appendix_a_message_byte_for_byte() [io]
+    var ex = ipfixexp.exporter_new(1, 0)
+    var out: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(build_a(var ex, var out), true)
+    // 000a 006c 6553f100 00000000 00000001, the template set of 28 bytes and
+    // the data set of 64 bytes: appendix A.2.1 and A.3.
+    var want = load("000a006c" + "6553f100" + "00000000" + "00000001" + "0002001c" + "01000005" + "00080004" + "000c0004" + "000f0004" + "00020004" + "00010004" + "01000040" + "c000020c" + "c00002fe" + "c0000201" + "00001391" + "00518c81" + "c000021b" + "c0000217" + "c0000202" + "000002ec" + "0005ef46" + "c0000238" + "c0000241" + "c0000203" + "00000005" + "00001986")
+    test.assert_eq(out.len(), 108)
+    test.assert_eq(same(var out, var want), true)
+    test.assert_eq(ipfixmsg.validate(var out), ipfixmsg.IPFIX_FAULT_NONE)
+
+@test
+fn test_the_sequence_number_counts_data_records_and_not_templates() [io]
+    var ex = ipfixexp.exporter_new(1, 0)
+    var out: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(ipfixexp.exporter_sequence(var ex), 0)
+
+    test.case("the first message has sequence 0 and three data records, so the next has 3")
+    test.assert_eq(build_a(var ex, var out), true)
+    test.assert_eq(ipfixmsg.ipfix_sequence(var out), 0)
+    test.assert_eq(ipfixexp.exporter_sequence(var ex), 3)
+
+    test.case("a message of a template set only adds nothing")
+    test.assert_eq(ipfixexp.exporter_begin(var ex, var out, 1700000001), true)
+    let t = ipfixexp.open_set(var out, 2)
+    var f = fields_256()
+    test.assert_eq(ipfixexp.put_template(var out, 256, var f), true)
+    test.assert_eq(ipfixexp.close_set(var out, t, false), true)
+    test.assert_eq(ipfixexp.exporter_end(var ex, var out), true)
+    test.assert_eq(ipfixmsg.ipfix_sequence(var out), 3)
+    test.assert_eq(ipfixexp.exporter_sequence(var ex), 3)
+
+    test.case("a message of two data records puts 5 in the one after")
+    test.assert_eq(ipfixexp.exporter_begin(var ex, var out, 1700000002), true)
+    let d = ipfixexp.open_set(var out, 256)
+    test.assert_eq(put_flow(var ex, var out, 1, 2, 3, 4, 5), true)
+    test.assert_eq(put_flow(var ex, var out, 6, 7, 8, 9, 10), true)
+    test.assert_eq(ipfixexp.close_set(var out, d, true), true)
+    test.assert_eq(ipfixexp.exporter_end(var ex, var out), true)
+    test.assert_eq(ipfixmsg.ipfix_sequence(var out), 3)
+    test.assert_eq(ipfixexp.exporter_sequence(var ex), 5)
+
+    test.case("a message that is begun again and dropped does not move the sequence")
+    test.assert_eq(ipfixexp.exporter_begin(var ex, var out, 1700000003), true)
+    let _d2 = ipfixexp.open_set(var out, 256)
+    test.assert_eq(put_flow(var ex, var out, 1, 2, 3, 4, 5), true)
+    test.assert_eq(ipfixexp.exporter_begin(var ex, var out, 1700000004), true)
+    test.assert_eq(ipfixexp.exporter_end(var ex, var out), true)
+    test.assert_eq(ipfixexp.exporter_sequence(var ex), 5)
+
+@test
+fn test_the_sequence_number_wraps_at_two_to_the_32() [io]
+    var ex = ipfixexp.exporter_new(1, 0xFFFFFFFE)
+    var out: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(build_a(var ex, var out), true)
+    test.assert_eq(ipfixmsg.ipfix_sequence(var out), 0xFFFFFFFE)
+    test.assert_eq(ipfixexp.exporter_sequence(var ex), 1)
+
+@test
+fn test_the_enterprise_template_of_appendix_a_2_2() [io]
+    var ex = ipfixexp.exporter_new(1, 0)
+    var out: Vec[u8; 1500] = Vec.new()
+    var f: Vec[IpfixField; 24] = Vec.new()
+    let _a = f.push(ipfixmsg.field(8, 4, 0))
+    let _b = f.push(ipfixmsg.field(12, 4, 0))
+    let _c = f.push(ipfixmsg.field(15, 4, 32473))
+    let _d = f.push(ipfixmsg.field(2, 4, 0))
+    let _e = f.push(ipfixmsg.field(1, 4, 0))
+    var ok = ipfixexp.exporter_begin(var ex, var out, 1700000000)
+    let t = ipfixexp.open_set(var out, 2)
+    ok = ok and ipfixexp.put_template(var out, 257, var f)
+    ok = ok and ipfixexp.close_set(var out, t, false)
+    ok = ok and ipfixexp.exporter_end(var ex, var out)
+    test.assert_eq(ok, true)
+    // The set is 32 bytes: the third field is 800f 0004 and the number.
+    var want = load("000a0030" + "6553f100" + "00000000" + "00000001" + "00020020" + "01010005" + "00080004" + "000c0004" + "800f0004" + "00007ed9" + "00020004" + "00010004")
+    test.assert_eq(same(var out, var want), true)
+
+@test
+fn test_the_options_template_of_appendix_a_4_3_with_its_padding() [io]
+    var ex = ipfixexp.exporter_new(1, 0)
+    var out: Vec[u8; 1500] = Vec.new()
+    var f: Vec[IpfixField; 24] = Vec.new()
+    let _a = f.push(ipfixmsg.field(123, 4, 32473))
+    let _b = f.push(ipfixmsg.field(41, 2, 0))
+    let _c = f.push(ipfixmsg.field(42, 2, 0))
+    var ok = ipfixexp.exporter_begin(var ex, var out, 1700000000)
+    let s = ipfixexp.open_set(var out, 3)
+    ok = ok and ipfixexp.put_options_template(var out, 260, 1, var f)
+    ok = ok and ipfixexp.close_set(var out, s, true)
+    let d = ipfixexp.open_set(var out, 260)
+    ok = ok and ipfixexp.put_u32(var out, 1) and ipfixexp.put_u16(var out, 345) and ipfixexp.put_u16(var out, 10201)
+    ipfixexp.end_record(var ex)
+    ok = ok and ipfixexp.put_u32(var out, 2) and ipfixexp.put_u16(var out, 690) and ipfixexp.put_u16(var out, 20402)
+    ipfixexp.end_record(var ex)
+    ok = ok and ipfixexp.close_set(var out, d, true)
+    ok = ok and ipfixexp.exporter_end(var ex, var out)
+    test.assert_eq(ok, true)
+    var want = load("000a0040" + "6553f100" + "00000000" + "00000001" + "0003001c" + "01040003" + "0001" + "807b0004" + "00007ed9" + "00290002" + "002a0002" + "0000" + "01040014" + "00000001" + "0159" + "27d9" + "00000002" + "02b2" + "4fb2")
+    test.assert_eq(out.len(), 64)
+    test.assert_eq(same(var out, var want), true)
+    test.assert_eq(ipfixexp.exporter_sequence(var ex), 2)
+
+@test
+fn test_withdrawals_are_built_as_figures_t_u_and_v_show() [io]
+    var out: Vec[u8; 1500] = Vec.new()
+    test.case("Figure U: all templates, set 2, length 8")
+    test.assert_eq(ipfixexp.put_all_templates_withdrawal(var out, false), true)
+    var u = load("0002" + "0008" + "0002" + "0000")
+    test.assert_eq(same(var out, var u), true)
+    test.case("Figure V: all options templates, set 3, length 8")
+    var o: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(ipfixexp.put_all_templates_withdrawal(var o, true), true)
+    var v = load("0003" + "0008" + "0003" + "0000")
+    test.assert_eq(same(var o, var v), true)
+    test.case("Figure T: two templates in one set, 12 bytes")
+    var t: Vec[u8; 1500] = Vec.new()
+    let s = ipfixexp.open_set(var t, 2)
+    test.assert_eq(ipfixexp.put_withdrawal(var t, 256), true)
+    test.assert_eq(ipfixexp.put_withdrawal(var t, 257), true)
+    test.assert_eq(ipfixexp.close_set(var t, s, false), true)
+    var w = load("0002" + "000c" + "0100" + "0000" + "0101" + "0000")
+    test.assert_eq(same(var t, var w), true)
+
+@test
+fn test_number_and_variable_length_writers() [io]
+    var out: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(ipfixexp.put_u8(var out, 0x1ff), true)
+    test.assert_eq(ipfixexp.put_u16(var out, 0x10203), true)
+    test.assert_eq(ipfixexp.put_u32(var out, 0x0102030405), true)
+    test.assert_eq(ipfixexp.put_u64(var out, 0x0102030405060708), true)
+    test.assert_eq(ipfixexp.put_u64(var out, -2), true)
+    var want = load("ff" + "0203" + "02030405" + "0102030405060708" + "fffffffffffffffe")
+    test.assert_eq(same(var out, var want), true)
+
+    test.case("a reduced-size number keeps the low bytes")
+    var r: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(ipfixexp.put_uint(var r, 0x01020304, 3), true)
+    test.assert_eq(ipfixexp.put_uint(var r, 0xAB, 1), true)
+    test.assert_eq(ipfixexp.put_uint(var r, 5, 8), true)
+    var rw = load("020304" + "ab" + "0000000000000005")
+    test.assert_eq(same(var r, var rw), true)
+    var bad: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(ipfixexp.put_uint(var bad, 5, 0), false)
+    test.assert_eq(ipfixexp.put_uint(var bad, 5, 9), false)
+
+    test.case("the length prefix: one byte under 255, three from 255")
+    var p: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(ipfixexp.put_varlen_prefix(var p, 0), true)
+    test.assert_eq(ipfixexp.put_varlen_prefix(var p, 254), true)
+    test.assert_eq(ipfixexp.put_varlen_prefix(var p, 255), true)
+    test.assert_eq(ipfixexp.put_varlen_prefix(var p, 300), true)
+    var pw = load("00" + "fe" + "ff00ff" + "ff012c")
+    test.assert_eq(same(var p, var pw), true)
+
+    test.case("a variable-length field is its prefix and its bytes")
+    var v: Vec[u8; 1500] = Vec.new()
+    var data: Vec[u8; 128] = Vec.new()
+    for b in [0x65, 0x74, 0x68]
+        let _x = data.push(b as u8)
+    test.assert_eq(ipfixexp.put_varlen(var v, var data), true)
+    var vw = load("03657468")
+    test.assert_eq(same(var v, var vw), true)
+    var empty: Vec[u8; 128] = Vec.new()
+    test.assert_eq(ipfixexp.put_varlen(var v, var empty), true)
+    test.assert_eq(v.len(), 5)
+    test.assert_eq(ipfixexp.put_bytes(var v, var empty), true)
+
+@test
+fn test_a_full_buffer_makes_every_writer_answer_false() [io]
+    var ex = ipfixexp.exporter_new(1, 0)
+    var full: Vec[u8; 1500] = Vec.new()
+    for _ in 0..1499
+        let _p = full.push(0 as u8)
+    test.assert_eq(ipfixexp.put_u16(var full, 1), false)
+    var f4: Vec[u8; 1500] = Vec.new()
+    for _ in 0..1498
+        let _p = f4.push(0 as u8)
+    test.assert_eq(ipfixexp.put_u32(var f4, 1), false)
+    var f8: Vec[u8; 1500] = Vec.new()
+    for _ in 0..1496
+        let _p = f8.push(0 as u8)
+    test.assert_eq(ipfixexp.put_u64(var f8, 1), false)
+    var f3: Vec[u8; 1500] = Vec.new()
+    for _ in 0..1498
+        let _p = f3.push(0 as u8)
+    test.assert_eq(ipfixexp.put_uint(var f3, 1, 4), false)
+    var s: Vec[u8; 1500] = Vec.new()
+    for _ in 0..1497
+        let _p = s.push(0 as u8)
+    test.assert_eq(ipfixexp.open_set(var s, 2), -1)
+    var data: Vec[u8; 128] = Vec.new()
+    for _ in 0..4
+        let _x = data.push(1 as u8)
+    var d: Vec[u8; 1500] = Vec.new()
+    for _ in 0..1497
+        let _p = d.push(0 as u8)
+    test.assert_eq(ipfixexp.put_bytes(var d, var data), false)
+    test.assert_eq(ipfixexp.put_varlen(var d, var data), false)
+    test.assert_eq(ipfixexp.put_varlen_prefix(var f8, 300), false)
+    var t: Vec[u8; 1500] = Vec.new()
+    for _ in 0..1498
+        let _p = t.push(0 as u8)
+    var fields = fields_256()
+    test.assert_eq(ipfixexp.put_template(var t, 256, var fields), false)
+    test.assert_eq(ipfixexp.put_options_template(var t, 256, 1, var fields), false)
+    test.assert_eq(ipfixexp.put_withdrawal(var t, 256), false)
+    test.assert_eq(ipfixexp.put_all_templates_withdrawal(var s, false), false)
+    var hd: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(ipfixexp.exporter_begin(var ex, var hd, 1), true)
+
+    test.case("an enterprise field when the buffer holds only the four bytes of an IANA one")
+    var e: Vec[u8; 1500] = Vec.new()
+    for _ in 0..1492
+        let _p = e.push(0 as u8)
+    var ef: Vec[IpfixField; 24] = Vec.new()
+    let _x = ef.push(ipfixmsg.field(7, 4, 99))
+    test.assert_eq(ipfixexp.put_template(var e, 300, var ef), false)
+
+@test
+fn test_close_set_and_exporter_end_refuse_what_was_not_begun() [io]
+    var ex = ipfixexp.exporter_new(1, 0)
+    var out: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(ipfixexp.exporter_end(var ex, var out), false)
+    test.assert_eq(ipfixexp.close_set(var out, -1, false), false)
+    test.assert_eq(ipfixexp.close_set(var out, 0, false), false)
+    test.case("padding brings a set to a multiple of four and no further")
+    let _b = ipfixexp.exporter_begin(var ex, var out, 1)
+    let s = ipfixexp.open_set(var out, 256)
+    test.assert_eq(ipfixexp.put_u8(var out, 7), true)
+    test.assert_eq(ipfixexp.close_set(var out, s, true), true)
+    test.assert_eq(out.len() % 4, 0)
+    test.assert_eq(ipfixmsg.set_length(var out, s), 8)
+    let s2 = ipfixexp.open_set(var out, 256)
+    test.assert_eq(ipfixexp.put_u32(var out, 7), true)
+    test.assert_eq(ipfixexp.close_set(var out, s2, true), true)
+    test.assert_eq(ipfixmsg.set_length(var out, s2), 8)
+
+@test
+fn test_a_message_built_by_the_exporter_is_read_back_by_the_collector() [io]
+    var ex = ipfixexp.exporter_new(42, 0)
+    var col = ipfixcol.collector_new()
+    var out: Vec[u8; 1500] = Vec.new()
+    // Template 300: interfaceName (82, variable), octetDeltaCount (1) in 4
+    // bytes, flowStartSeconds (150) in 4 bytes and sourceIPv6Address (27).
+    var f: Vec[IpfixField; 24] = Vec.new()
+    let _a = f.push(ipfixmsg.field(82, 65535, 0))
+    let _b = f.push(ipfixmsg.field(1, 4, 0))
+    let _c = f.push(ipfixmsg.field(150, 4, 0))
+    let _d = f.push(ipfixmsg.field(27, 16, 0))
+    var ok = ipfixexp.exporter_begin(var ex, var out, 1700000000)
+    let t = ipfixexp.open_set(var out, 2)
+    ok = ok and ipfixexp.put_template(var out, 300, var f)
+    ok = ok and ipfixexp.close_set(var out, t, false)
+    let d = ipfixexp.open_set(var out, 300)
+    var name: Vec[u8; 128] = Vec.new()
+    for c in [0x65, 0x74, 0x68, 0x30]
+        let _x = name.push(c as u8)
+    ok = ok and ipfixexp.put_varlen(var out, var name) and ipfixexp.put_uint(var out, 123456, 4) and ipfixexp.put_u32(var out, 1700000000)
+    ok = ok and ipfixexp.put_u64(var out, 0x20010db800000000) and ipfixexp.put_u64(var out, 1)
+    ipfixexp.end_record(var ex)
+    ok = ok and ipfixexp.close_set(var out, d, true)
+    ok = ok and ipfixexp.exporter_end(var ex, var out)
+    test.assert_eq(ok, true)
+
+    test.assert_eq(ipfixcol.collector_receive(var col, 1, ipfixcol.IPFIX_TRANSPORT_TCP, 5, var out),
+        ipfixmsg.IPFIX_FAULT_NONE)
+    let idx = ipfixcol.collector_find(var col, 1, 42, 10, 300)
+    let set_at = ipfixmsg.next_set(var out, ipfixmsg.first_set(var out))
+    test.assert_eq(ipfixcol.record_count(var out, var col, idx, set_at), 1)
+    let r = ipfixcol.record_first(var out, var col, idx, set_at)
+    let n = ipfixcol.field_value(var out, var col, idx, set_at, r, 0)
+    test.assert_eq(n.kind, ipfixie.IPFIX_T_STRING)
+    test.assert_eq(n.len, 4)
+    test.assert_eq(ipfixmsg.u8_at(var out, n.at + 3), 0x30)
+    test.assert_eq(ipfixcol.field_value(var out, var col, idx, set_at, r, 1).u, 123456)
+    let when = ipfixcol.field_value(var out, var col, idx, set_at, r, 2)
+    test.assert_eq(when.kind, ipfixie.IPFIX_T_DATETIME_SECONDS)
+    test.assert_eq(when.u, 1700000000)
+    let v6 = ipfixcol.field_value(var out, var col, idx, set_at, r, 3)
+    test.assert_eq(v6.kind, ipfixie.IPFIX_T_IPV6)
+    test.assert_eq(v6.ok, true)
+    test.assert_eq(ipfixmsg.u32_at(var out, v6.at), 0x20010db8)
+    test.assert_eq(ipfixmsg.u32_at(var out, v6.at + 12), 1)

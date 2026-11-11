@@ -1,0 +1,975 @@
+// ipfixie.nv — the information elements of the IANA IPFIX registry that
+// a flow exporter uses first, and the decoding of a field by the abstract
+// data type of its element (RFC 7012 section 3.1 and RFC 7011 section
+// 6.2).
+//
+// The registry is the one at
+// https://www.iana.org/assignments/ipfix/ipfix.xhtml, last updated on
+// 2026-09-11.  The table holds the elements 1 to 299 that have an
+// abstract data type: 270 of them, with the name and the type the
+// registry gives.  Element 97 is reserved for NetFlow compatibility and
+// is not in it.  The elements from 300 up, and the elements an enterprise
+// defines, answer the name "unknown" and the type octetArray, and a
+// caller that knows their type passes it to `decode_value`.
+//
+// Every function is `@tier(embedded)` and `@no_alloc`.  A name is a
+// string literal in flash.  A decoded field is an `IpfixValue`, a value
+// of eight scalar fields: numbers are in the fields, and bytes (an
+// address of 16 bytes, a string, an octet array) are named by their
+// offset in the message and their length.
+
+use ipfixmsg
+
+// ── Abstract data types (RFC 7012 section 3.1) ──────────────────────
+
+// octetArray: bytes of any length.
+pub const IPFIX_T_OCTETS = 0
+// unsigned8, which a template may carry in a shorter field.
+pub const IPFIX_T_UNSIGNED8 = 1
+// unsigned16.
+pub const IPFIX_T_UNSIGNED16 = 2
+// unsigned32.
+pub const IPFIX_T_UNSIGNED32 = 3
+// unsigned64.
+pub const IPFIX_T_UNSIGNED64 = 4
+// signed8.
+pub const IPFIX_T_SIGNED8 = 5
+// signed16.
+pub const IPFIX_T_SIGNED16 = 6
+// signed32.
+pub const IPFIX_T_SIGNED32 = 7
+// signed64.
+pub const IPFIX_T_SIGNED64 = 8
+// float32.
+pub const IPFIX_T_FLOAT32 = 9
+// float64.
+pub const IPFIX_T_FLOAT64 = 10
+// boolean: one byte, 1 for true and 2 for false.
+pub const IPFIX_T_BOOLEAN = 11
+// macAddress: six bytes.
+pub const IPFIX_T_MAC = 12
+// string: UTF-8 text.
+pub const IPFIX_T_STRING = 13
+// dateTimeSeconds: unsigned seconds since 1970-01-01 UTC, four bytes.
+pub const IPFIX_T_DATETIME_SECONDS = 14
+// dateTimeMilliseconds: unsigned milliseconds since 1970, eight bytes.
+pub const IPFIX_T_DATETIME_MILLISECONDS = 15
+// dateTimeMicroseconds: an NTP timestamp, eight bytes.
+pub const IPFIX_T_DATETIME_MICROSECONDS = 16
+// dateTimeNanoseconds: an NTP timestamp, eight bytes.
+pub const IPFIX_T_DATETIME_NANOSECONDS = 17
+// ipv4Address: four bytes.
+pub const IPFIX_T_IPV4 = 18
+// ipv6Address: sixteen bytes.
+pub const IPFIX_T_IPV6 = 19
+// basicList (RFC 6313): a list of one element type.
+pub const IPFIX_T_BASIC_LIST = 20
+// subTemplateList (RFC 6313).
+pub const IPFIX_T_SUB_TEMPLATE_LIST = 21
+// subTemplateMultiList (RFC 6313).
+pub const IPFIX_T_SUB_TEMPLATE_MULTI_LIST = 22
+// unsigned256: a 256-bit number in 32 bytes, which the registry gives to
+// one element.
+pub const IPFIX_T_UNSIGNED256 = 23
+
+// The name of an abstract data type.
+pub @tier(embedded)
+@no_alloc
+fn type_name(t: Int) -> Str
+    match t
+        0  => "octetArray"
+        1  => "unsigned8"
+        2  => "unsigned16"
+        3  => "unsigned32"
+        4  => "unsigned64"
+        5  => "signed8"
+        6  => "signed16"
+        7  => "signed32"
+        8  => "signed64"
+        9  => "float32"
+        10 => "float64"
+        11 => "boolean"
+        12 => "macAddress"
+        13 => "string"
+        14 => "dateTimeSeconds"
+        15 => "dateTimeMilliseconds"
+        16 => "dateTimeMicroseconds"
+        17 => "dateTimeNanoseconds"
+        18 => "ipv4Address"
+        19 => "ipv6Address"
+        20 => "basicList"
+        21 => "subTemplateList"
+        22 => "subTemplateMultiList"
+        23 => "unsigned256"
+        _  => "unknown type"
+
+// The semantics of a basicList (RFC 6313 section 4.4.1): 0 undefined, 1
+// noneOf, 2 exactlyOneOf, 3 oneOrMoreOf, 4 allOf, 5 ordered.
+pub const IPFIX_LIST_UNDEFINED = 0
+// noneOf.
+pub const IPFIX_LIST_NONE_OF = 1
+// exactlyOneOf.
+pub const IPFIX_LIST_EXACTLY_ONE_OF = 2
+// oneOrMoreOf.
+pub const IPFIX_LIST_ONE_OR_MORE_OF = 3
+// allOf.
+pub const IPFIX_LIST_ALL_OF = 4
+// ordered.
+pub const IPFIX_LIST_ORDERED = 5
+
+// ── The table ───────────────────────────────────────────────────────
+
+// The name of the IANA information element `id`, or "unknown".
+pub @tier(embedded)
+@no_alloc
+fn ie_name(id: Int) -> Str
+    match id
+        1   => "octetDeltaCount"
+        2   => "packetDeltaCount"
+        3   => "deltaFlowCount"
+        4   => "protocolIdentifier"
+        5   => "ipClassOfService"
+        6   => "tcpControlBits"
+        7   => "sourceTransportPort"
+        8   => "sourceIPv4Address"
+        9   => "sourceIPv4PrefixLength"
+        10  => "ingressInterface"
+        11  => "destinationTransportPort"
+        12  => "destinationIPv4Address"
+        13  => "destinationIPv4PrefixLength"
+        14  => "egressInterface"
+        15  => "ipNextHopIPv4Address"
+        16  => "bgpSourceAsNumber"
+        17  => "bgpDestinationAsNumber"
+        18  => "bgpNextHopIPv4Address"
+        19  => "postMCastPacketDeltaCount"
+        20  => "postMCastOctetDeltaCount"
+        21  => "flowEndSysUpTime"
+        22  => "flowStartSysUpTime"
+        23  => "postOctetDeltaCount"
+        24  => "postPacketDeltaCount"
+        25  => "minimumIpTotalLength"
+        26  => "maximumIpTotalLength"
+        27  => "sourceIPv6Address"
+        28  => "destinationIPv6Address"
+        29  => "sourceIPv6PrefixLength"
+        30  => "destinationIPv6PrefixLength"
+        31  => "flowLabelIPv6"
+        32  => "icmpTypeCodeIPv4"
+        33  => "igmpType"
+        34  => "samplingInterval"
+        35  => "samplingAlgorithm"
+        36  => "flowActiveTimeout"
+        37  => "flowIdleTimeout"
+        38  => "engineType"
+        39  => "engineId"
+        40  => "exportedOctetTotalCount"
+        41  => "exportedMessageTotalCount"
+        42  => "exportedFlowRecordTotalCount"
+        43  => "ipv4RouterSc"
+        44  => "sourceIPv4Prefix"
+        45  => "destinationIPv4Prefix"
+        46  => "mplsTopLabelType"
+        47  => "mplsTopLabelIPv4Address"
+        48  => "samplerId"
+        49  => "samplerMode"
+        50  => "samplerRandomInterval"
+        51  => "classId"
+        52  => "minimumTTL"
+        53  => "maximumTTL"
+        54  => "fragmentIdentification"
+        55  => "postIpClassOfService"
+        56  => "sourceMacAddress"
+        57  => "postDestinationMacAddress"
+        58  => "vlanId"
+        59  => "postVlanId"
+        60  => "ipVersion"
+        61  => "flowDirection"
+        62  => "ipNextHopIPv6Address"
+        63  => "bgpNextHopIPv6Address"
+        64  => "ipv6ExtensionHeaders"
+        70  => "mplsTopLabelStackSection"
+        71  => "mplsLabelStackSection2"
+        72  => "mplsLabelStackSection3"
+        73  => "mplsLabelStackSection4"
+        74  => "mplsLabelStackSection5"
+        75  => "mplsLabelStackSection6"
+        76  => "mplsLabelStackSection7"
+        77  => "mplsLabelStackSection8"
+        78  => "mplsLabelStackSection9"
+        79  => "mplsLabelStackSection10"
+        80  => "destinationMacAddress"
+        81  => "postSourceMacAddress"
+        82  => "interfaceName"
+        83  => "interfaceDescription"
+        84  => "samplerName"
+        85  => "octetTotalCount"
+        86  => "packetTotalCount"
+        87  => "flagsAndSamplerId"
+        88  => "fragmentOffset"
+        89  => "forwardingStatus"
+        90  => "mplsVpnRouteDistinguisher"
+        91  => "mplsTopLabelPrefixLength"
+        92  => "srcTrafficIndex"
+        93  => "dstTrafficIndex"
+        94  => "applicationDescription"
+        95  => "applicationId"
+        96  => "applicationName"
+        98  => "postIpDiffServCodePoint"
+        99  => "multicastReplicationFactor"
+        100 => "className"
+        101 => "classificationEngineId"
+        102 => "layer2packetSectionOffset"
+        103 => "layer2packetSectionSize"
+        104 => "layer2packetSectionData"
+        128 => "bgpNextAdjacentAsNumber"
+        129 => "bgpPrevAdjacentAsNumber"
+        130 => "exporterIPv4Address"
+        131 => "exporterIPv6Address"
+        132 => "droppedOctetDeltaCount"
+        133 => "droppedPacketDeltaCount"
+        134 => "droppedOctetTotalCount"
+        135 => "droppedPacketTotalCount"
+        136 => "flowEndReason"
+        137 => "commonPropertiesId"
+        138 => "observationPointId"
+        139 => "icmpTypeCodeIPv6"
+        140 => "mplsTopLabelIPv6Address"
+        141 => "lineCardId"
+        142 => "portId"
+        143 => "meteringProcessId"
+        144 => "exportingProcessId"
+        145 => "templateId"
+        146 => "wlanChannelId"
+        147 => "wlanSSID"
+        148 => "flowId"
+        149 => "observationDomainId"
+        150 => "flowStartSeconds"
+        151 => "flowEndSeconds"
+        152 => "flowStartMilliseconds"
+        153 => "flowEndMilliseconds"
+        154 => "flowStartMicroseconds"
+        155 => "flowEndMicroseconds"
+        156 => "flowStartNanoseconds"
+        157 => "flowEndNanoseconds"
+        158 => "flowStartDeltaMicroseconds"
+        159 => "flowEndDeltaMicroseconds"
+        160 => "systemInitTimeMilliseconds"
+        161 => "flowDurationMilliseconds"
+        162 => "flowDurationMicroseconds"
+        163 => "observedFlowTotalCount"
+        164 => "ignoredPacketTotalCount"
+        165 => "ignoredOctetTotalCount"
+        166 => "notSentFlowTotalCount"
+        167 => "notSentPacketTotalCount"
+        168 => "notSentOctetTotalCount"
+        169 => "destinationIPv6Prefix"
+        170 => "sourceIPv6Prefix"
+        171 => "postOctetTotalCount"
+        172 => "postPacketTotalCount"
+        173 => "flowKeyIndicator"
+        174 => "postMCastPacketTotalCount"
+        175 => "postMCastOctetTotalCount"
+        176 => "icmpTypeIPv4"
+        177 => "icmpCodeIPv4"
+        178 => "icmpTypeIPv6"
+        179 => "icmpCodeIPv6"
+        180 => "udpSourcePort"
+        181 => "udpDestinationPort"
+        182 => "tcpSourcePort"
+        183 => "tcpDestinationPort"
+        184 => "tcpSequenceNumber"
+        185 => "tcpAcknowledgementNumber"
+        186 => "tcpWindowSize"
+        187 => "tcpUrgentPointer"
+        188 => "tcpHeaderLength"
+        189 => "ipHeaderLength"
+        190 => "totalLengthIPv4"
+        191 => "payloadLengthIPv6"
+        192 => "ipTTL"
+        193 => "nextHeaderIPv6"
+        194 => "mplsPayloadLength"
+        195 => "ipDiffServCodePoint"
+        196 => "ipPrecedence"
+        197 => "fragmentFlags"
+        198 => "octetDeltaSumOfSquares"
+        199 => "octetTotalSumOfSquares"
+        200 => "mplsTopLabelTTL"
+        201 => "mplsLabelStackLength"
+        202 => "mplsLabelStackDepth"
+        203 => "mplsTopLabelExp"
+        204 => "ipPayloadLength"
+        205 => "udpMessageLength"
+        206 => "isMulticast"
+        207 => "ipv4IHL"
+        208 => "ipv4Options"
+        209 => "tcpOptions"
+        210 => "paddingOctets"
+        211 => "collectorIPv4Address"
+        212 => "collectorIPv6Address"
+        213 => "exportInterface"
+        214 => "exportProtocolVersion"
+        215 => "exportTransportProtocol"
+        216 => "collectorTransportPort"
+        217 => "exporterTransportPort"
+        218 => "tcpSynTotalCount"
+        219 => "tcpFinTotalCount"
+        220 => "tcpRstTotalCount"
+        221 => "tcpPshTotalCount"
+        222 => "tcpAckTotalCount"
+        223 => "tcpUrgTotalCount"
+        224 => "ipTotalLength"
+        225 => "postNATSourceIPv4Address"
+        226 => "postNATDestinationIPv4Address"
+        227 => "postNAPTSourceTransportPort"
+        228 => "postNAPTDestinationTransportPort"
+        229 => "natOriginatingAddressRealm"
+        230 => "natEvent"
+        231 => "initiatorOctets"
+        232 => "responderOctets"
+        233 => "firewallEvent"
+        234 => "ingressVRFID"
+        235 => "egressVRFID"
+        236 => "VRFname"
+        237 => "postMplsTopLabelExp"
+        238 => "tcpWindowScale"
+        239 => "biflowDirection"
+        240 => "ethernetHeaderLength"
+        241 => "ethernetPayloadLength"
+        242 => "ethernetTotalLength"
+        243 => "dot1qVlanId"
+        244 => "dot1qPriority"
+        245 => "dot1qCustomerVlanId"
+        246 => "dot1qCustomerPriority"
+        247 => "metroEvcId"
+        248 => "metroEvcType"
+        249 => "pseudoWireId"
+        250 => "pseudoWireType"
+        251 => "pseudoWireControlWord"
+        252 => "ingressPhysicalInterface"
+        253 => "egressPhysicalInterface"
+        254 => "postDot1qVlanId"
+        255 => "postDot1qCustomerVlanId"
+        256 => "ethernetType"
+        257 => "postIpPrecedence"
+        258 => "collectionTimeMilliseconds"
+        259 => "exportSctpStreamId"
+        260 => "maxExportSeconds"
+        261 => "maxFlowEndSeconds"
+        262 => "messageMD5Checksum"
+        263 => "messageScope"
+        264 => "minExportSeconds"
+        265 => "minFlowStartSeconds"
+        266 => "opaqueOctets"
+        267 => "sessionScope"
+        268 => "maxFlowEndMicroseconds"
+        269 => "maxFlowEndMilliseconds"
+        270 => "maxFlowEndNanoseconds"
+        271 => "minFlowStartMicroseconds"
+        272 => "minFlowStartMilliseconds"
+        273 => "minFlowStartNanoseconds"
+        274 => "collectorCertificate"
+        275 => "exporterCertificate"
+        276 => "dataRecordsReliability"
+        277 => "observationPointType"
+        278 => "newConnectionDeltaCount"
+        279 => "connectionSumDurationSeconds"
+        280 => "connectionTransactionId"
+        281 => "postNATSourceIPv6Address"
+        282 => "postNATDestinationIPv6Address"
+        283 => "natPoolId"
+        284 => "natPoolName"
+        285 => "anonymizationFlags"
+        286 => "anonymizationTechnique"
+        287 => "informationElementIndex"
+        288 => "p2pTechnology"
+        289 => "tunnelTechnology"
+        290 => "encryptedTechnology"
+        291 => "basicList"
+        292 => "subTemplateList"
+        293 => "subTemplateMultiList"
+        294 => "bgpValidityState"
+        295 => "IPSecSPI"
+        296 => "greKey"
+        297 => "natType"
+        298 => "initiatorPackets"
+        299 => "responderPackets"
+        _   => "unknown"
+
+// Whether the table names the element `id`.
+pub @tier(embedded)
+@no_alloc
+fn ie_is_known(id: Int) -> Bool
+    id >= 1 and id <= 64 or id >= 70 and id <= 96 or id >= 98 and id <= 104 or id >= 128 and id <= 299
+
+// The abstract data type of the IANA information element `id`, one of
+// the `IPFIX_T_*` numbers; octetArray for an element the table does not
+// hold.
+pub @tier(embedded)
+@no_alloc
+fn ie_type(id: Int) -> Int
+    match id
+        1   => IPFIX_T_UNSIGNED64
+        2   => IPFIX_T_UNSIGNED64
+        3   => IPFIX_T_UNSIGNED64
+        4   => IPFIX_T_UNSIGNED8
+        5   => IPFIX_T_UNSIGNED8
+        6   => IPFIX_T_UNSIGNED16
+        7   => IPFIX_T_UNSIGNED16
+        8   => IPFIX_T_IPV4
+        9   => IPFIX_T_UNSIGNED8
+        10  => IPFIX_T_UNSIGNED32
+        11  => IPFIX_T_UNSIGNED16
+        12  => IPFIX_T_IPV4
+        13  => IPFIX_T_UNSIGNED8
+        14  => IPFIX_T_UNSIGNED32
+        15  => IPFIX_T_IPV4
+        16  => IPFIX_T_UNSIGNED32
+        17  => IPFIX_T_UNSIGNED32
+        18  => IPFIX_T_IPV4
+        19  => IPFIX_T_UNSIGNED64
+        20  => IPFIX_T_UNSIGNED64
+        21  => IPFIX_T_UNSIGNED32
+        22  => IPFIX_T_UNSIGNED32
+        23  => IPFIX_T_UNSIGNED64
+        24  => IPFIX_T_UNSIGNED64
+        25  => IPFIX_T_UNSIGNED64
+        26  => IPFIX_T_UNSIGNED64
+        27  => IPFIX_T_IPV6
+        28  => IPFIX_T_IPV6
+        29  => IPFIX_T_UNSIGNED8
+        30  => IPFIX_T_UNSIGNED8
+        31  => IPFIX_T_UNSIGNED32
+        32  => IPFIX_T_UNSIGNED16
+        33  => IPFIX_T_UNSIGNED8
+        34  => IPFIX_T_UNSIGNED32
+        35  => IPFIX_T_UNSIGNED8
+        36  => IPFIX_T_UNSIGNED16
+        37  => IPFIX_T_UNSIGNED16
+        38  => IPFIX_T_UNSIGNED8
+        39  => IPFIX_T_UNSIGNED8
+        40  => IPFIX_T_UNSIGNED64
+        41  => IPFIX_T_UNSIGNED64
+        42  => IPFIX_T_UNSIGNED64
+        43  => IPFIX_T_IPV4
+        44  => IPFIX_T_IPV4
+        45  => IPFIX_T_IPV4
+        46  => IPFIX_T_UNSIGNED8
+        47  => IPFIX_T_IPV4
+        48  => IPFIX_T_UNSIGNED8
+        49  => IPFIX_T_UNSIGNED8
+        50  => IPFIX_T_UNSIGNED32
+        51  => IPFIX_T_UNSIGNED8
+        52  => IPFIX_T_UNSIGNED8
+        53  => IPFIX_T_UNSIGNED8
+        54  => IPFIX_T_UNSIGNED32
+        55  => IPFIX_T_UNSIGNED8
+        56  => IPFIX_T_MAC
+        57  => IPFIX_T_MAC
+        58  => IPFIX_T_UNSIGNED16
+        59  => IPFIX_T_UNSIGNED16
+        60  => IPFIX_T_UNSIGNED8
+        61  => IPFIX_T_UNSIGNED8
+        62  => IPFIX_T_IPV6
+        63  => IPFIX_T_IPV6
+        64  => IPFIX_T_UNSIGNED32
+        70  => IPFIX_T_OCTETS
+        71  => IPFIX_T_OCTETS
+        72  => IPFIX_T_OCTETS
+        73  => IPFIX_T_OCTETS
+        74  => IPFIX_T_OCTETS
+        75  => IPFIX_T_OCTETS
+        76  => IPFIX_T_OCTETS
+        77  => IPFIX_T_OCTETS
+        78  => IPFIX_T_OCTETS
+        79  => IPFIX_T_OCTETS
+        80  => IPFIX_T_MAC
+        81  => IPFIX_T_MAC
+        82  => IPFIX_T_STRING
+        83  => IPFIX_T_STRING
+        84  => IPFIX_T_STRING
+        85  => IPFIX_T_UNSIGNED64
+        86  => IPFIX_T_UNSIGNED64
+        87  => IPFIX_T_UNSIGNED32
+        88  => IPFIX_T_UNSIGNED16
+        89  => IPFIX_T_UNSIGNED32
+        90  => IPFIX_T_OCTETS
+        91  => IPFIX_T_UNSIGNED8
+        92  => IPFIX_T_UNSIGNED32
+        93  => IPFIX_T_UNSIGNED32
+        94  => IPFIX_T_STRING
+        95  => IPFIX_T_OCTETS
+        96  => IPFIX_T_STRING
+        98  => IPFIX_T_UNSIGNED8
+        99  => IPFIX_T_UNSIGNED32
+        100 => IPFIX_T_STRING
+        101 => IPFIX_T_UNSIGNED8
+        102 => IPFIX_T_UNSIGNED16
+        103 => IPFIX_T_UNSIGNED16
+        104 => IPFIX_T_OCTETS
+        128 => IPFIX_T_UNSIGNED32
+        129 => IPFIX_T_UNSIGNED32
+        130 => IPFIX_T_IPV4
+        131 => IPFIX_T_IPV6
+        132 => IPFIX_T_UNSIGNED64
+        133 => IPFIX_T_UNSIGNED64
+        134 => IPFIX_T_UNSIGNED64
+        135 => IPFIX_T_UNSIGNED64
+        136 => IPFIX_T_UNSIGNED8
+        137 => IPFIX_T_UNSIGNED64
+        138 => IPFIX_T_UNSIGNED64
+        139 => IPFIX_T_UNSIGNED16
+        140 => IPFIX_T_IPV6
+        141 => IPFIX_T_UNSIGNED32
+        142 => IPFIX_T_UNSIGNED32
+        143 => IPFIX_T_UNSIGNED32
+        144 => IPFIX_T_UNSIGNED32
+        145 => IPFIX_T_UNSIGNED16
+        146 => IPFIX_T_UNSIGNED8
+        147 => IPFIX_T_STRING
+        148 => IPFIX_T_UNSIGNED64
+        149 => IPFIX_T_UNSIGNED32
+        150 => IPFIX_T_DATETIME_SECONDS
+        151 => IPFIX_T_DATETIME_SECONDS
+        152 => IPFIX_T_DATETIME_MILLISECONDS
+        153 => IPFIX_T_DATETIME_MILLISECONDS
+        154 => IPFIX_T_DATETIME_MICROSECONDS
+        155 => IPFIX_T_DATETIME_MICROSECONDS
+        156 => IPFIX_T_DATETIME_NANOSECONDS
+        157 => IPFIX_T_DATETIME_NANOSECONDS
+        158 => IPFIX_T_UNSIGNED32
+        159 => IPFIX_T_UNSIGNED32
+        160 => IPFIX_T_DATETIME_MILLISECONDS
+        161 => IPFIX_T_UNSIGNED32
+        162 => IPFIX_T_UNSIGNED32
+        163 => IPFIX_T_UNSIGNED64
+        164 => IPFIX_T_UNSIGNED64
+        165 => IPFIX_T_UNSIGNED64
+        166 => IPFIX_T_UNSIGNED64
+        167 => IPFIX_T_UNSIGNED64
+        168 => IPFIX_T_UNSIGNED64
+        169 => IPFIX_T_IPV6
+        170 => IPFIX_T_IPV6
+        171 => IPFIX_T_UNSIGNED64
+        172 => IPFIX_T_UNSIGNED64
+        173 => IPFIX_T_UNSIGNED64
+        174 => IPFIX_T_UNSIGNED64
+        175 => IPFIX_T_UNSIGNED64
+        176 => IPFIX_T_UNSIGNED8
+        177 => IPFIX_T_UNSIGNED8
+        178 => IPFIX_T_UNSIGNED8
+        179 => IPFIX_T_UNSIGNED8
+        180 => IPFIX_T_UNSIGNED16
+        181 => IPFIX_T_UNSIGNED16
+        182 => IPFIX_T_UNSIGNED16
+        183 => IPFIX_T_UNSIGNED16
+        184 => IPFIX_T_UNSIGNED32
+        185 => IPFIX_T_UNSIGNED32
+        186 => IPFIX_T_UNSIGNED16
+        187 => IPFIX_T_UNSIGNED16
+        188 => IPFIX_T_UNSIGNED8
+        189 => IPFIX_T_UNSIGNED8
+        190 => IPFIX_T_UNSIGNED16
+        191 => IPFIX_T_UNSIGNED16
+        192 => IPFIX_T_UNSIGNED8
+        193 => IPFIX_T_UNSIGNED8
+        194 => IPFIX_T_UNSIGNED32
+        195 => IPFIX_T_UNSIGNED8
+        196 => IPFIX_T_UNSIGNED8
+        197 => IPFIX_T_UNSIGNED8
+        198 => IPFIX_T_UNSIGNED64
+        199 => IPFIX_T_UNSIGNED64
+        200 => IPFIX_T_UNSIGNED8
+        201 => IPFIX_T_UNSIGNED32
+        202 => IPFIX_T_UNSIGNED32
+        203 => IPFIX_T_UNSIGNED8
+        204 => IPFIX_T_UNSIGNED32
+        205 => IPFIX_T_UNSIGNED16
+        206 => IPFIX_T_UNSIGNED8
+        207 => IPFIX_T_UNSIGNED8
+        208 => IPFIX_T_UNSIGNED32
+        209 => IPFIX_T_UNSIGNED64
+        210 => IPFIX_T_OCTETS
+        211 => IPFIX_T_IPV4
+        212 => IPFIX_T_IPV6
+        213 => IPFIX_T_UNSIGNED32
+        214 => IPFIX_T_UNSIGNED8
+        215 => IPFIX_T_UNSIGNED8
+        216 => IPFIX_T_UNSIGNED16
+        217 => IPFIX_T_UNSIGNED16
+        218 => IPFIX_T_UNSIGNED64
+        219 => IPFIX_T_UNSIGNED64
+        220 => IPFIX_T_UNSIGNED64
+        221 => IPFIX_T_UNSIGNED64
+        222 => IPFIX_T_UNSIGNED64
+        223 => IPFIX_T_UNSIGNED64
+        224 => IPFIX_T_UNSIGNED64
+        225 => IPFIX_T_IPV4
+        226 => IPFIX_T_IPV4
+        227 => IPFIX_T_UNSIGNED16
+        228 => IPFIX_T_UNSIGNED16
+        229 => IPFIX_T_UNSIGNED8
+        230 => IPFIX_T_UNSIGNED8
+        231 => IPFIX_T_UNSIGNED64
+        232 => IPFIX_T_UNSIGNED64
+        233 => IPFIX_T_UNSIGNED8
+        234 => IPFIX_T_UNSIGNED32
+        235 => IPFIX_T_UNSIGNED32
+        236 => IPFIX_T_STRING
+        237 => IPFIX_T_UNSIGNED8
+        238 => IPFIX_T_UNSIGNED16
+        239 => IPFIX_T_UNSIGNED8
+        240 => IPFIX_T_UNSIGNED8
+        241 => IPFIX_T_UNSIGNED16
+        242 => IPFIX_T_UNSIGNED16
+        243 => IPFIX_T_UNSIGNED16
+        244 => IPFIX_T_UNSIGNED8
+        245 => IPFIX_T_UNSIGNED16
+        246 => IPFIX_T_UNSIGNED8
+        247 => IPFIX_T_STRING
+        248 => IPFIX_T_UNSIGNED8
+        249 => IPFIX_T_UNSIGNED32
+        250 => IPFIX_T_UNSIGNED16
+        251 => IPFIX_T_UNSIGNED32
+        252 => IPFIX_T_UNSIGNED32
+        253 => IPFIX_T_UNSIGNED32
+        254 => IPFIX_T_UNSIGNED16
+        255 => IPFIX_T_UNSIGNED16
+        256 => IPFIX_T_UNSIGNED16
+        257 => IPFIX_T_UNSIGNED8
+        258 => IPFIX_T_DATETIME_MILLISECONDS
+        259 => IPFIX_T_UNSIGNED16
+        260 => IPFIX_T_DATETIME_SECONDS
+        261 => IPFIX_T_DATETIME_SECONDS
+        262 => IPFIX_T_OCTETS
+        263 => IPFIX_T_UNSIGNED8
+        264 => IPFIX_T_DATETIME_SECONDS
+        265 => IPFIX_T_DATETIME_SECONDS
+        266 => IPFIX_T_OCTETS
+        267 => IPFIX_T_UNSIGNED8
+        268 => IPFIX_T_DATETIME_MICROSECONDS
+        269 => IPFIX_T_DATETIME_MILLISECONDS
+        270 => IPFIX_T_DATETIME_NANOSECONDS
+        271 => IPFIX_T_DATETIME_MICROSECONDS
+        272 => IPFIX_T_DATETIME_MILLISECONDS
+        273 => IPFIX_T_DATETIME_NANOSECONDS
+        274 => IPFIX_T_OCTETS
+        275 => IPFIX_T_OCTETS
+        276 => IPFIX_T_BOOLEAN
+        277 => IPFIX_T_UNSIGNED8
+        278 => IPFIX_T_UNSIGNED32
+        279 => IPFIX_T_UNSIGNED64
+        280 => IPFIX_T_UNSIGNED64
+        281 => IPFIX_T_IPV6
+        282 => IPFIX_T_IPV6
+        283 => IPFIX_T_UNSIGNED32
+        284 => IPFIX_T_STRING
+        285 => IPFIX_T_UNSIGNED16
+        286 => IPFIX_T_UNSIGNED16
+        287 => IPFIX_T_UNSIGNED16
+        288 => IPFIX_T_STRING
+        289 => IPFIX_T_STRING
+        290 => IPFIX_T_STRING
+        291 => IPFIX_T_BASIC_LIST
+        292 => IPFIX_T_SUB_TEMPLATE_LIST
+        293 => IPFIX_T_SUB_TEMPLATE_MULTI_LIST
+        294 => IPFIX_T_UNSIGNED8
+        295 => IPFIX_T_UNSIGNED32
+        296 => IPFIX_T_UNSIGNED32
+        297 => IPFIX_T_UNSIGNED8
+        298 => IPFIX_T_UNSIGNED64
+        299 => IPFIX_T_UNSIGNED64
+        _   => IPFIX_T_OCTETS
+
+// ── A decoded field ─────────────────────────────────────────────────
+
+// The value of one field of a data record.
+//
+// `kind` is the abstract data type the field was decoded as.  `ok` is
+// false when the field's length is not one the type allows (an ipv4Address
+// of five bytes, a boolean that is not 1 or 2); the other fields then
+// hold what could be read.
+//
+// - An unsigned or signed integer, a boolean (1 for true), a MAC address
+//   (48 bits), a dateTimeSeconds, a dateTimeMilliseconds and an
+//   ipv4Address are in `u`; a signed number is sign-extended.  An
+//   unsigned64 above 2^63 is in `u` as a negative number, and `hi` and
+//   `lo` are always its upper and lower 32 bits, which is how a caller
+//   reads one.
+// - A float32 or float64 is in `f`; `u` holds its bits (`hi` and `lo`
+//   for a float64), so that a caller can tell an infinity or a NaN, which
+//   `f` shows as 0.0.
+// - The NTP timestamps of dateTimeMicroseconds and dateTimeNanoseconds
+//   are in `hi` (seconds since 1900) and `lo` (the fraction in 2^-32
+//   seconds); `ntp_unix_seconds` and `ntp_nanoseconds` convert them.
+// - A string, an octetArray, an ipv6Address, an unsigned256 and a list
+//   are named by `at` and `len`, the offset and the length of their bytes
+//   in the message.
+pub @value
+struct IpfixValue
+    kind: Int
+    ok: Bool
+    u: Int
+    hi: Int
+    lo: Int
+    f: Float
+    at: Int
+    len: Int
+
+// The unsigned number in `len` bytes from `at`, at most eight, as the
+// low 64 bits: the reduced-size encoding of RFC 7011 section 6.2.
+@tier(embedded)
+@no_alloc
+fn be_bits(var m: Vec[u8; 1500], at: Int, len: Int) -> Int
+    var v = 0
+    for i in 0..len
+        v = (v << 8) | ipfixmsg.u8_at(var m, at + i)
+    v
+
+// The upper 32 bits of an eight-byte field at `at` of `len` bytes.
+@tier(embedded)
+@no_alloc
+fn high_word(var m: Vec[u8; 1500], at: Int, len: Int) -> Int
+    if len > 4
+        be_bits(var m, at, len - 4)
+    else
+        0
+
+// The lower 32 bits of a field of `len` bytes at `at`.
+@tier(embedded)
+@no_alloc
+fn low_word(var m: Vec[u8; 1500], at: Int, len: Int) -> Int
+    if len > 4
+        be_bits(var m, at + len - 4, 4)
+    else
+        be_bits(var m, at, len)
+
+// 2 raised to `e`, for the exponents of a 64-bit float.
+@tier(embedded)
+@no_alloc
+fn pow2(e: Int) -> Float
+    var r = 1.0
+    if e >= 0
+        for _ in 0..e
+            r = r * 2.0
+    else
+        for _ in 0..0 - e
+            r = r / 2.0
+    r
+
+// The float whose IEEE 754 binary32 bits are `bits`; an infinity or a
+// NaN answers 0.0.
+@tier(embedded)
+@no_alloc
+fn float_of_bits32(bits: Int) -> Float
+    let e = (bits >> 23) & 0xFF
+    let mant = bits & 0x7FFFFF
+    var v = 0.0
+    if e == 255
+        v = 0.0
+    elif e == 0
+        v = mant as Float / 8388608.0 * pow2(-126)
+    else
+        v = (1.0 + mant as Float / 8388608.0) * pow2(e - 127)
+    if (bits >> 31) != 0
+        v = 0.0 - v
+    v
+
+// The float whose IEEE 754 binary64 bits are `hi` and `lo`; an infinity
+// or a NaN answers 0.0.
+@tier(embedded)
+@no_alloc
+fn float_of_bits64(hi: Int, lo: Int) -> Float
+    let e = (hi >> 20) & 0x7FF
+    let mant_hi = hi & 0xFFFFF
+    let mant = mant_hi as Float * 4294967296.0 + lo as Float
+    var v = 0.0
+    if e == 2047
+        v = 0.0
+    elif e == 0
+        v = mant / 4503599627370496.0 * pow2(-1022)
+    else
+        v = (1.0 + mant / 4503599627370496.0) * pow2(e - 1023)
+    if (hi >> 31) != 0
+        v = 0.0 - v
+    v
+
+// The `len` bytes at `at` as a signed number, sign-extended from the
+// top bit of the first byte.
+@tier(embedded)
+@no_alloc
+fn signed_bits(var m: Vec[u8; 1500], at: Int, len: Int) -> Int
+    let v = be_bits(var m, at, len)
+    if len < 8 and len > 0 and (ipfixmsg.u8_at(var m, at) & 0x80) != 0
+        v - (1 << (8 * len))
+    else
+        v
+
+// Decode the `len` bytes at `at` of the message as a field of abstract
+// data type `kind`.  Integers may be shorter than their type (RFC 7011
+// section 6.2): an unsigned64 in four bytes is read as four.
+pub @tier(embedded)
+@no_alloc
+fn decode_value(var m: Vec[u8; 1500], at: Int, len: Int, kind: Int) -> IpfixValue
+    if at < 0 or len < 0 or at + len > m.len()
+        return IpfixValue { kind: kind, ok: false, u: 0, hi: 0, lo: 0, f: 0.0, at: at, len: len }
+    var ok = true
+    var u = 0
+    var hi = 0
+    var lo = 0
+    var f = 0.0
+    if kind == IPFIX_T_UNSIGNED8 or kind == IPFIX_T_UNSIGNED16 or kind == IPFIX_T_UNSIGNED32 or kind == IPFIX_T_UNSIGNED64 or kind == IPFIX_T_DATETIME_SECONDS or kind == IPFIX_T_DATETIME_MILLISECONDS
+        ok = len >= 1 and len <= 8
+        u = be_bits(var m, at, len)
+        hi = high_word(var m, at, len)
+        lo = low_word(var m, at, len)
+    elif kind == IPFIX_T_SIGNED8 or kind == IPFIX_T_SIGNED16 or kind == IPFIX_T_SIGNED32 or kind == IPFIX_T_SIGNED64
+        ok = len >= 1 and len <= 8
+        u = signed_bits(var m, at, len)
+        hi = high_word(var m, at, len)
+        lo = low_word(var m, at, len)
+    elif kind == IPFIX_T_FLOAT32 or kind == IPFIX_T_FLOAT64
+        ok = len == 4 or len == 8
+        u = be_bits(var m, at, len)
+        hi = high_word(var m, at, len)
+        lo = low_word(var m, at, len)
+        if len == 4
+            f = float_of_bits32(u)
+        elif len == 8
+            f = float_of_bits64(hi, lo)
+    elif kind == IPFIX_T_BOOLEAN
+        let b = ipfixmsg.u8_at(var m, at)
+        ok = len == 1 and (b == 1 or b == 2)
+        if b == 1
+            u = 1
+    elif kind == IPFIX_T_MAC
+        ok = len == 6
+        u = be_bits(var m, at, len)
+    elif kind == IPFIX_T_IPV4
+        ok = len == 4
+        u = be_bits(var m, at, len)
+    elif kind == IPFIX_T_IPV6
+        ok = len == 16
+    elif kind == IPFIX_T_DATETIME_MICROSECONDS or kind == IPFIX_T_DATETIME_NANOSECONDS
+        ok = len == 8
+        hi = high_word(var m, at, len)
+        lo = low_word(var m, at, len)
+        u = be_bits(var m, at, len)
+    elif kind == IPFIX_T_UNSIGNED256
+        ok = len == 32
+    IpfixValue { kind: kind, ok: ok, u: u, hi: hi, lo: lo, f: f, at: at, len: len }
+
+// Seconds since 1970-01-01 of an NTP timestamp's seconds field, which
+// counts from 1900-01-01.
+pub @tier(embedded)
+@no_alloc
+fn ntp_unix_seconds(ntp_seconds: Int) -> Int
+    ntp_seconds - 2208988800
+
+// The nanoseconds of an NTP timestamp's fraction, which counts in units
+// of 2^-32 seconds.
+pub @tier(embedded)
+@no_alloc
+fn ntp_nanoseconds(ntp_fraction: Int) -> Int
+    (ntp_fraction * 1000000000) >> 32
+
+// ── The basicList of RFC 6313 ───────────────────────────────────────
+
+// The length of the header of the basicList whose bytes start at `at`:
+// the semantic, the field identifier, the element length and, when the
+// identifier has its enterprise bit, the enterprise number.
+pub @tier(embedded)
+@no_alloc
+fn basic_list_header_len(var m: Vec[u8; 1500], at: Int) -> Int
+    if (ipfixmsg.u16_at(var m, at + 1) & ipfixmsg.IPFIX_ENTERPRISE_BIT) != 0
+        9
+    else
+        5
+
+// The semantic of the basicList at `at`, one of `IPFIX_LIST_*`.
+pub @tier(embedded)
+@no_alloc
+fn basic_list_semantic(var m: Vec[u8; 1500], at: Int) -> Int
+    ipfixmsg.u8_at(var m, at)
+
+// The information element identifier of the elements of the list.
+pub @tier(embedded)
+@no_alloc
+fn basic_list_element_id(var m: Vec[u8; 1500], at: Int) -> Int
+    ipfixmsg.u16_at(var m, at + 1) & 0x7FFF
+
+// The enterprise number of the elements, or 0 for an IANA element.
+pub @tier(embedded)
+@no_alloc
+fn basic_list_enterprise(var m: Vec[u8; 1500], at: Int) -> Int
+    if basic_list_header_len(var m, at) == 9
+        ipfixmsg.u32_at(var m, at + 5)
+    else
+        0
+
+// The length of each element, or `IPFIX_VARLEN` when each carries its
+// own length.
+pub @tier(embedded)
+@no_alloc
+fn basic_list_element_length(var m: Vec[u8; 1500], at: Int) -> Int
+    ipfixmsg.u16_at(var m, at + 3)
+
+// The span of element `i` of the basicList at `at` of `len` bytes: the
+// offset and length of its bytes with a variable-length prefix skipped,
+// or an offset of -1 for an element the list does not hold.
+pub @tier(embedded)
+@no_alloc
+fn basic_list_element(var m: Vec[u8; 1500], at: Int, len: Int, i: Int) -> ipfixmsg.IpfixSpan
+    let hdr = basic_list_header_len(var m, at)
+    let elen = basic_list_element_length(var m, at)
+    let end = at + len
+    var pos = at + hdr
+    var found = ipfixmsg.IpfixSpan { at: -1, len: 0 }
+    var live = i >= 0 and len >= hdr and end <= m.len()
+    var k = 0
+    for _ in 0..1500
+        if live and pos < end
+            var size = elen
+            var skip = 0
+            if elen == ipfixmsg.IPFIX_VARLEN
+                size = ipfixmsg.u8_at(var m, pos)
+                skip = 1
+                if size == 255
+                    size = ipfixmsg.u16_at(var m, pos + 1)
+                    skip = 3
+            if pos + skip + size > end
+                live = false
+            elif k == i
+                found = ipfixmsg.IpfixSpan { at: pos + skip, len: size }
+                live = false
+            else
+                k = k + 1
+                pos = pos + skip + size
+        else
+            live = false
+    found
+
+// How many elements the basicList at `at` of `len` bytes holds.
+pub @tier(embedded)
+@no_alloc
+fn basic_list_count(var m: Vec[u8; 1500], at: Int, len: Int) -> Int
+    var n = 0
+    for i in 0..1500
+        if basic_list_element(var m, at, len, i).at >= 0
+            n = n + 1
+    n
+
+// Element `i` of the basicList at `at` of `len` bytes, decoded by the
+// type of its information element.  An element of an enterprise, or one
+// the table does not hold, is an octetArray.
+pub @tier(embedded)
+@no_alloc
+fn basic_list_value(var m: Vec[u8; 1500], at: Int, len: Int, i: Int) -> IpfixValue
+    let span = basic_list_element(var m, at, len, i)
+    var kind = IPFIX_T_OCTETS
+    if basic_list_enterprise(var m, at) == 0
+        kind = ie_type(basic_list_element_id(var m, at))
+    if span.at < 0
+        IpfixValue { kind: kind, ok: false, u: 0, hi: 0, lo: 0, f: 0.0, at: -1, len: 0 }
+    else
+        decode_value(var m, span.at, span.len, kind)

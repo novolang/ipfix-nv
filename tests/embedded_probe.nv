@@ -1,0 +1,174 @@
+// tests/embedded_probe.nv — the device claim, as firmware that builds
+// for a Cortex-M, boots under QEMU, and checks its answers.
+//
+// `scripts/shard_audit.sh`'s `core-embedded` row copies this file and the
+// modules it names into a package of its own and runs
+//
+//   novo build --target=nrf52-qemu src/probe.nv
+//
+// which produces a Cortex-M4 image or fails.  The same image boots with
+//
+//   qemu-system-arm -machine mps2-an386 -nographic -semihosting -kernel probe.elf
+//
+// and writes `PASS: ipfix-embedded` when every check holds.
+//
+// THE CONSUMER IS A DEVICE THAT EXPORTS FLOW RECORDS, OR COLLECTS THEM
+// FROM A NEIGHBOUR.  It has a UDP or TCP stack and no heap.  This program
+// is the exporter and the collector of one link, in one image: the
+// exporter sends a template and three flow records of the RFC 7011
+// appendix A example in one message, the collector keeps the template and
+// decodes the records, and a NetFlow version 5 datagram and a version 9
+// packet are read besides.  No message is a list or a string; every one
+// is a 1500-byte buffer on the stack, and the build proves it with
+// `@no_alloc`.
+
+use ipfixmsg
+use ipfixie
+use ipfixexp
+use ipfixcol
+use nfv5
+
+// One flow of the appendix A.3 table into the open data set.
+@tier(embedded)
+@no_alloc
+fn put_flow(var ex: ipfixexp.IpfixExporter, var out: Vec[u8; 1500], src: Int, dst: Int, hop: Int,
+            packets: Int, octets: Int)
+    let _a = ipfixexp.put_u32(var out, src)
+    let _b = ipfixexp.put_u32(var out, dst)
+    let _c = ipfixexp.put_u32(var out, hop)
+    let _d = ipfixexp.put_u32(var out, packets)
+    let _e = ipfixexp.put_u32(var out, octets)
+    ipfixexp.end_record(var ex)
+
+// The message of appendix A.2.1 and A.3: a Template Set for template 256
+// and a Data Set of three flows.
+@tier(embedded)
+@no_alloc
+fn export_flows(var ex: ipfixexp.IpfixExporter, var out: Vec[u8; 1500]) -> Bool
+    var fields: Vec[IpfixField; 24] = Vec.new()
+    let _f1 = fields.push(ipfixmsg.field(8, 4, 0))
+    let _f2 = fields.push(ipfixmsg.field(12, 4, 0))
+    let _f3 = fields.push(ipfixmsg.field(15, 4, 0))
+    let _f4 = fields.push(ipfixmsg.field(2, 4, 0))
+    let _f5 = fields.push(ipfixmsg.field(1, 4, 0))
+    var ok = ipfixexp.exporter_begin(var ex, var out, 1700000000)
+    let t = ipfixexp.open_set(var out, 2)
+    ok = ok and ipfixexp.put_template(var out, 256, var fields)
+    ok = ok and ipfixexp.close_set(var out, t, false)
+    let d = ipfixexp.open_set(var out, 256)
+    put_flow(var ex, var out, 0xC000020C, 0xC00002FE, 0xC0000201, 5009, 5344385)
+    put_flow(var ex, var out, 0xC000021B, 0xC0000217, 0xC0000202, 748, 388934)
+    put_flow(var ex, var out, 0xC0000238, 0xC0000241, 0xC0000203, 5, 6534)
+    ok = ok and ipfixexp.close_set(var out, d, true)
+    ok and ipfixexp.exporter_end(var ex, var out)
+
+// A NetFlow version 9 packet of one template and one data record,
+// written with the primitives of the exporter module.
+@tier(embedded)
+@no_alloc
+fn netflow9(var out: Vec[u8; 1500])
+    out.clear()
+    let _h = ipfixexp.put_u16(var out, 9)
+    let _c = ipfixexp.put_u16(var out, 2)
+    let _u = ipfixexp.put_u32(var out, 10000)
+    let _s = ipfixexp.put_u32(var out, 1700000000)
+    let _q = ipfixexp.put_u32(var out, 7)
+    let _i = ipfixexp.put_u32(var out, 100)
+    // Template FlowSet 0: template 256 of IN_BYTES (1) of 4 bytes and
+    // L4_SRC_PORT (7) of 2.
+    let _a = ipfixexp.put_u16(var out, 0)
+    let _b = ipfixexp.put_u16(var out, 16)
+    let _t = ipfixexp.put_u16(var out, 256)
+    let _n = ipfixexp.put_u16(var out, 2)
+    let _f1 = ipfixexp.put_u16(var out, 1)
+    let _l1 = ipfixexp.put_u16(var out, 4)
+    let _f2 = ipfixexp.put_u16(var out, 7)
+    let _l2 = ipfixexp.put_u16(var out, 2)
+    // Data FlowSet 256: one record of 6 bytes, 1000 octets from port 80.
+    let _d = ipfixexp.put_u16(var out, 256)
+    let _e = ipfixexp.put_u16(var out, 10)
+    let _o = ipfixexp.put_u32(var out, 1000)
+    let _p = ipfixexp.put_u16(var out, 80)
+
+// The exchange, counted: one point for each thing a device depends on.
+@tier(embedded)
+@no_alloc
+fn score() -> Int
+    var n = 0
+    var ex = ipfixexp.exporter_new(1, 0)
+    var col = ipfixcol.collector_new()
+    var wire: Vec[u8; 1500] = Vec.new()
+
+    // The exporter builds the message; its length is the appendix's 108.
+    if export_flows(var ex, var wire) and wire.len() == 108
+        n = n + 1
+    if ipfixmsg.validate(var wire) == ipfixmsg.IPFIX_FAULT_NONE and ipfixexp.exporter_sequence(var ex) == 3
+        n = n + 1
+
+    // The collector keeps the template.
+    if ipfixcol.collector_receive(var col, 1, ipfixcol.IPFIX_TRANSPORT_TCP, 100, var wire) == ipfixmsg.IPFIX_FAULT_NONE
+        n = n + 1
+    let idx = ipfixcol.collector_find(var col, 1, 1, 10, 256)
+    if idx >= 0 and ipfixcol.template_field_count(var col, idx) == 5 and ipfixcol.template_field_type(var col, idx, 0) == ipfixie.IPFIX_T_IPV4
+        n = n + 1
+
+    // And decodes the three records of the data set.
+    let set_at = ipfixmsg.next_set(var wire, ipfixmsg.first_set(var wire))
+    if ipfixcol.data_template(var col, 1, var wire, set_at) == idx and ipfixcol.record_count(var wire, var col, idx, set_at) == 3
+        n = n + 1
+    var rec = ipfixcol.record_first(var wire, var col, idx, set_at)
+    if ipfixcol.field_value(var wire, var col, idx, set_at, rec, 0).u == 0xC000020C and ipfixcol.field_value(var wire, var col, idx, set_at, rec, 4).u == 5344385
+        n = n + 1
+    rec = ipfixcol.record_next(var wire, var col, idx, set_at, rec)
+    rec = ipfixcol.record_next(var wire, var col, idx, set_at, rec)
+    if ipfixcol.field_value(var wire, var col, idx, set_at, rec, 3).u == 5 and ipfixcol.field_value(var wire, var col, idx, set_at, rec, 4).u == 6534
+        n = n + 1
+    if ipfixcol.record_next(var wire, var col, idx, set_at, rec) == -1
+        n = n + 1
+
+    // A withdrawal over TCP removes the template.
+    var gone: Vec[u8; 1500] = Vec.new()
+    var ex2 = ipfixexp.exporter_new(1, 3)
+    let _b = ipfixexp.exporter_begin(var ex2, var gone, 1700000001)
+    let s = ipfixexp.open_set(var gone, 2)
+    let _w = ipfixexp.put_withdrawal(var gone, 256)
+    let _c = ipfixexp.close_set(var gone, s, false)
+    let _e = ipfixexp.exporter_end(var ex2, var gone)
+    let _r = ipfixcol.collector_receive(var col, 1, ipfixcol.IPFIX_TRANSPORT_TCP, 101, var gone)
+    if ipfixcol.collector_template_count(var col) == 0 and ipfixmsg.ipfix_sequence(var gone) == 3
+        n = n + 1
+
+    // NetFlow version 9: the same collector, the same reader.
+    netflow9(var wire)
+    if ipfixcol.collector_receive(var col, 2, ipfixcol.IPFIX_TRANSPORT_UDP, 200, var wire) == ipfixmsg.IPFIX_FAULT_NONE
+        n = n + 1
+    let i9 = ipfixcol.collector_find(var col, 2, 100, 9, 256)
+    let s9 = ipfixmsg.next_set(var wire, ipfixmsg.first_set(var wire))
+    let r9 = ipfixcol.record_first(var wire, var col, i9, s9)
+    if i9 >= 0 and ipfixcol.field_value(var wire, var col, i9, s9, r9, 0).u == 1000 and ipfixcol.field_value(var wire, var col, i9, s9, r9, 1).u == 80
+        n = n + 1
+
+    // NetFlow version 5: a header and a record.
+    nfv5.nf5_begin(var wire, 3600000, 1700000000, 0, 1000, 0, 0, 0)
+    let rec5 = nfv5.Nf5Record { src: 0xC0000201, dst: 0xC6336407, nexthop: 0, input: 3, output: 4, packets: 10, octets: 1500,
+        first: 1, last: 2, srcport: 12345, dstport: 443, tcp_flags: 0x1b, protocol: 6, tos: 0,
+        src_as: 0, dst_as: 0, src_mask: 24, dst_mask: 24 }
+    if nfv5.nf5_put_record(var wire, rec5) and ipfixmsg.validate(var wire) == ipfixmsg.IPFIX_FAULT_NONE
+        n = n + 1
+    if nfv5.nf5_record(var wire, 0).dstport == 443 and nfv5.nf5_count(var wire) == 1
+        n = n + 1
+
+    // The registry names an element.
+    if ipfixie.ie_type(8) == ipfixie.IPFIX_T_IPV4
+        n = n + 1
+    n
+
+@tier(embedded)
+fn main() [hw, time]
+    bsp.board.init()
+    if score() == 14
+        hal.uart.write("PASS: ipfix-embedded\n")
+    else
+        hal.uart.write("FAIL: ipfix-embedded\n")
+    loop
+        core.rt.sleep_ms(1000)

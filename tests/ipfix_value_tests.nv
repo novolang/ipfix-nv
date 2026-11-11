@@ -1,0 +1,365 @@
+// ipfix_value_tests.nv — the information element table and the decoding
+// of a field by its abstract data type (RFC 7012 section 3.1), with the
+// reduced-size encoding of RFC 7011 section 6.2 and the basicList of RFC
+// 6313.
+//
+// The table is checked against the IANA registry file
+// https://www.iana.org/assignments/ipfix/ipfix-information-elements.csv
+// (last updated 2026-09-11): a sample of elements by name and type, and
+// three sums over all 270 entries that were computed from the file and
+// change if any name or type does.  The fields are written out by hand,
+// with the bytes beside what they mean.
+
+use std.test
+use std.bytes
+use std.str
+use ipfixmsg
+use ipfixie
+
+// A message from hexadecimal text.
+fn load(hex: Str) -> Vec[u8; 1500]
+    var m: Vec[u8; 1500] = Vec.new()
+    for b in bytes.to_byte_list(bytes.from_hex(hex) ?? bytes.zeros(0))
+        let _p = m.push(b)
+    m
+
+// Decode all of `hex` as one field of `kind`.
+fn dec(hex: Str, kind: Int) -> ipfixie.IpfixValue
+    var m = load(hex)
+    ipfixie.decode_value(var m, 0, m.len(), kind)
+
+// ── The table ───────────────────────────────────────────────────────
+
+@test
+fn test_a_sample_of_elements_by_name_and_type() [io]
+    test.assert_eq(ipfixie.ie_name(1), "octetDeltaCount")
+    test.assert_eq(ipfixie.ie_type(1), ipfixie.IPFIX_T_UNSIGNED64)
+    test.assert_eq(ipfixie.ie_name(2), "packetDeltaCount")
+    test.assert_eq(ipfixie.ie_name(4), "protocolIdentifier")
+    test.assert_eq(ipfixie.ie_type(4), ipfixie.IPFIX_T_UNSIGNED8)
+    test.assert_eq(ipfixie.ie_name(6), "tcpControlBits")
+    test.assert_eq(ipfixie.ie_type(6), ipfixie.IPFIX_T_UNSIGNED16)
+    test.assert_eq(ipfixie.ie_name(7), "sourceTransportPort")
+    test.assert_eq(ipfixie.ie_type(7), ipfixie.IPFIX_T_UNSIGNED16)
+    test.assert_eq(ipfixie.ie_name(8), "sourceIPv4Address")
+    test.assert_eq(ipfixie.ie_type(8), ipfixie.IPFIX_T_IPV4)
+    test.assert_eq(ipfixie.ie_name(10), "ingressInterface")
+    test.assert_eq(ipfixie.ie_type(10), ipfixie.IPFIX_T_UNSIGNED32)
+    test.assert_eq(ipfixie.ie_name(11), "destinationTransportPort")
+    test.assert_eq(ipfixie.ie_name(12), "destinationIPv4Address")
+    test.assert_eq(ipfixie.ie_name(15), "ipNextHopIPv4Address")
+    test.assert_eq(ipfixie.ie_name(27), "sourceIPv6Address")
+    test.assert_eq(ipfixie.ie_type(27), ipfixie.IPFIX_T_IPV6)
+    test.assert_eq(ipfixie.ie_name(56), "sourceMacAddress")
+    test.assert_eq(ipfixie.ie_type(56), ipfixie.IPFIX_T_MAC)
+    test.assert_eq(ipfixie.ie_name(82), "interfaceName")
+    test.assert_eq(ipfixie.ie_type(82), ipfixie.IPFIX_T_STRING)
+    test.assert_eq(ipfixie.ie_name(141), "lineCardId")
+    test.assert_eq(ipfixie.ie_name(150), "flowStartSeconds")
+    test.assert_eq(ipfixie.ie_type(150), ipfixie.IPFIX_T_DATETIME_SECONDS)
+    test.assert_eq(ipfixie.ie_type(152), ipfixie.IPFIX_T_DATETIME_MILLISECONDS)
+    test.assert_eq(ipfixie.ie_type(154), ipfixie.IPFIX_T_DATETIME_MICROSECONDS)
+    test.assert_eq(ipfixie.ie_type(156), ipfixie.IPFIX_T_DATETIME_NANOSECONDS)
+    test.assert_eq(ipfixie.ie_name(156), "flowStartNanoseconds")
+    test.assert_eq(ipfixie.ie_name(291), "basicList")
+    test.assert_eq(ipfixie.ie_type(291), ipfixie.IPFIX_T_BASIC_LIST)
+    test.assert_eq(ipfixie.ie_type(292), ipfixie.IPFIX_T_SUB_TEMPLATE_LIST)
+    test.assert_eq(ipfixie.ie_type(293), ipfixie.IPFIX_T_SUB_TEMPLATE_MULTI_LIST)
+    test.assert_eq(ipfixie.ie_name(299), "responderPackets")
+    test.assert_eq(ipfixie.ie_type(224), ipfixie.IPFIX_T_UNSIGNED64)
+    test.assert_eq(ipfixie.ie_type(225), ipfixie.IPFIX_T_IPV4)
+
+@test
+fn test_an_element_the_table_does_not_hold_is_unknown_bytes() [io]
+    for id in [0, 97, 65, 69, 105, 127, 300, 1000, 32767, -1]
+        test.assert_eq(ipfixie.ie_is_known(id), false)
+        test.assert_eq(ipfixie.ie_name(id), "unknown")
+        test.assert_eq(ipfixie.ie_type(id), ipfixie.IPFIX_T_OCTETS)
+
+@test
+fn test_the_table_matches_the_registry_in_whole() [io]
+    var known = 0
+    var weighted = 0
+    var name_bytes = 0
+    var id_sum = 0
+    for id in 0..400
+        if ipfixie.ie_is_known(id)
+            known = known + 1
+            weighted = weighted + id * ipfixie.ie_type(id)
+            name_bytes = name_bytes + str.len(ipfixie.ie_name(id))
+            id_sum = id_sum + id
+    test.assert_eq(known, 270)
+    test.assert_eq(id_sum, 41750)
+    test.assert_eq(weighted, 238879)
+    test.assert_eq(name_bytes, 4795)
+
+@test
+fn test_every_data_type_has_a_name() [io]
+    test.assert_eq(ipfixie.type_name(0), "octetArray")
+    test.assert_eq(ipfixie.type_name(1), "unsigned8")
+    test.assert_eq(ipfixie.type_name(2), "unsigned16")
+    test.assert_eq(ipfixie.type_name(3), "unsigned32")
+    test.assert_eq(ipfixie.type_name(4), "unsigned64")
+    test.assert_eq(ipfixie.type_name(5), "signed8")
+    test.assert_eq(ipfixie.type_name(6), "signed16")
+    test.assert_eq(ipfixie.type_name(7), "signed32")
+    test.assert_eq(ipfixie.type_name(8), "signed64")
+    test.assert_eq(ipfixie.type_name(9), "float32")
+    test.assert_eq(ipfixie.type_name(10), "float64")
+    test.assert_eq(ipfixie.type_name(11), "boolean")
+    test.assert_eq(ipfixie.type_name(12), "macAddress")
+    test.assert_eq(ipfixie.type_name(13), "string")
+    test.assert_eq(ipfixie.type_name(14), "dateTimeSeconds")
+    test.assert_eq(ipfixie.type_name(15), "dateTimeMilliseconds")
+    test.assert_eq(ipfixie.type_name(16), "dateTimeMicroseconds")
+    test.assert_eq(ipfixie.type_name(17), "dateTimeNanoseconds")
+    test.assert_eq(ipfixie.type_name(18), "ipv4Address")
+    test.assert_eq(ipfixie.type_name(19), "ipv6Address")
+    test.assert_eq(ipfixie.type_name(20), "basicList")
+    test.assert_eq(ipfixie.type_name(21), "subTemplateList")
+    test.assert_eq(ipfixie.type_name(22), "subTemplateMultiList")
+    test.assert_eq(ipfixie.type_name(23), "unsigned256")
+    test.assert_eq(ipfixie.type_name(24), "unknown type")
+
+// ── Integers ────────────────────────────────────────────────────────
+
+@test
+fn test_unsigned_integers_of_every_size() [io]
+    test.case("an unsigned64 in its full 8 bytes below 2^63")
+    let a = dec("0000000100000002", ipfixie.IPFIX_T_UNSIGNED64)
+    test.assert_eq(a.ok, true)
+    test.assert_eq(a.hi, 1)
+    test.assert_eq(a.lo, 2)
+    test.assert_eq(a.u, 4294967298)
+    test.case("an unsigned64 above 2^63 is a negative number in u, with hi and lo intact")
+    let b = dec("ffffffffffffffff", ipfixie.IPFIX_T_UNSIGNED64)
+    test.assert_eq(b.u, -1)
+    test.assert_eq(b.hi, 0xFFFFFFFF)
+    test.assert_eq(b.lo, 0xFFFFFFFF)
+    test.case("reduced-size encoding: an unsigned64 in 1, 2, 3, 4, 5 and 6 bytes")
+    test.assert_eq(dec("2a", ipfixie.IPFIX_T_UNSIGNED64).u, 42)
+    test.assert_eq(dec("0102", ipfixie.IPFIX_T_UNSIGNED64).u, 258)
+    test.assert_eq(dec("010203", ipfixie.IPFIX_T_UNSIGNED64).u, 66051)
+    test.assert_eq(dec("01020304", ipfixie.IPFIX_T_UNSIGNED64).u, 16909060)
+    test.assert_eq(dec("0102030405", ipfixie.IPFIX_T_UNSIGNED64).u, 4328719365)
+    test.assert_eq(dec("0102030405", ipfixie.IPFIX_T_UNSIGNED64).hi, 1)
+    test.assert_eq(dec("0102030405", ipfixie.IPFIX_T_UNSIGNED64).lo, 0x02030405)
+    test.assert_eq(dec("010203040506", ipfixie.IPFIX_T_UNSIGNED64).u, 1108152157446)
+    test.assert_eq(dec("010203040506", ipfixie.IPFIX_T_UNSIGNED64).hi, 0x0102)
+    test.case("an unsigned32, unsigned16 and unsigned8")
+    test.assert_eq(dec("c0a80001", ipfixie.IPFIX_T_UNSIGNED32).u, 3232235521)
+    test.assert_eq(dec("01bb", ipfixie.IPFIX_T_UNSIGNED16).u, 443)
+    test.assert_eq(dec("11", ipfixie.IPFIX_T_UNSIGNED8).u, 17)
+    test.case("a length of zero, or over eight, is not a number")
+    test.assert_eq(dec("", ipfixie.IPFIX_T_UNSIGNED32).ok, false)
+    test.assert_eq(dec("010203040506070809", ipfixie.IPFIX_T_UNSIGNED64).ok, false)
+
+@test
+fn test_signed_integers_are_sign_extended_from_their_own_size() [io]
+    test.assert_eq(dec("fe", ipfixie.IPFIX_T_SIGNED8).u, -2)
+    test.assert_eq(dec("7f", ipfixie.IPFIX_T_SIGNED8).u, 127)
+    test.assert_eq(dec("80", ipfixie.IPFIX_T_SIGNED8).u, -128)
+    test.assert_eq(dec("fed4", ipfixie.IPFIX_T_SIGNED16).u, -300)
+    test.assert_eq(dec("7fff", ipfixie.IPFIX_T_SIGNED16).u, 32767)
+    test.assert_eq(dec("80000000", ipfixie.IPFIX_T_SIGNED32).u, -2147483648)
+    test.assert_eq(dec("7fffffff", ipfixie.IPFIX_T_SIGNED32).u, 2147483647)
+    test.assert_eq(dec("fffffffffffffffe", ipfixie.IPFIX_T_SIGNED64).u, -2)
+    test.case("reduced size: a signed32 in two bytes, a signed64 in three")
+    test.assert_eq(dec("ff38", ipfixie.IPFIX_T_SIGNED32).u, -200)
+    test.assert_eq(dec("fffffe", ipfixie.IPFIX_T_SIGNED64).u, -2)
+    test.assert_eq(dec("010000", ipfixie.IPFIX_T_SIGNED64).u, 65536)
+    test.case("a signed number of zero or nine bytes is not a number")
+    test.assert_eq(dec("", ipfixie.IPFIX_T_SIGNED8).ok, false)
+    test.assert_eq(dec("000000000000000001", ipfixie.IPFIX_T_SIGNED64).ok, false)
+
+// ── Floats ──────────────────────────────────────────────────────────
+
+@test
+fn test_float32_and_float64_are_decoded_from_their_bits() [io]
+    test.case("float32: 1.5, -2.25, 0.15625, 1, 0 and negative zero")
+    test.assert_eq(dec("3fc00000", ipfixie.IPFIX_T_FLOAT32).f, 1.5)
+    test.assert_eq(dec("c0100000", ipfixie.IPFIX_T_FLOAT32).f, -2.25)
+    test.assert_eq(dec("3e200000", ipfixie.IPFIX_T_FLOAT32).f, 0.15625)
+    test.assert_eq(dec("3f800000", ipfixie.IPFIX_T_FLOAT32).f, 1.0)
+    test.assert_eq(dec("00000000", ipfixie.IPFIX_T_FLOAT32).f, 0.0)
+    test.assert_eq(dec("3fc00000", ipfixie.IPFIX_T_FLOAT32).u, 0x3fc00000)
+    test.case("float32: the smallest subnormal and a large power of two")
+    let tiny = dec("00000001", ipfixie.IPFIX_T_FLOAT32)
+    test.assert_eq(tiny.f > 0.0 and tiny.f < 0.000000000000000000000000000000000000000001, true)
+    test.assert_eq(dec("7f000000", ipfixie.IPFIX_T_FLOAT32).f > 1.0e38, true)
+    test.case("float32: an infinity and a NaN have no value but keep their bits")
+    let inf = dec("7f800000", ipfixie.IPFIX_T_FLOAT32)
+    test.assert_eq(inf.f, 0.0)
+    test.assert_eq(inf.u, 0x7f800000)
+    test.assert_eq(inf.ok, true)
+    test.assert_eq(dec("7fc00000", ipfixie.IPFIX_T_FLOAT32).u, 0x7fc00000)
+    test.case("float64: -2.25, 1, 0.5 and 0.1")
+    test.assert_eq(dec("c002000000000000", ipfixie.IPFIX_T_FLOAT64).f, -2.25)
+    test.assert_eq(dec("3ff0000000000000", ipfixie.IPFIX_T_FLOAT64).f, 1.0)
+    test.assert_eq(dec("3fe0000000000000", ipfixie.IPFIX_T_FLOAT64).f, 0.5)
+    let p1 = dec("3fb999999999999a", ipfixie.IPFIX_T_FLOAT64)
+    test.assert_eq(p1.f > 0.0999999999999 and p1.f < 0.1000000000001, true)
+    test.assert_eq(p1.hi, 0x3fb99999)
+    test.assert_eq(p1.lo, 0x9999999a)
+    test.case("float64: a subnormal, and an infinity")
+    test.assert_eq(dec("0000000000000001", ipfixie.IPFIX_T_FLOAT64).f > 0.0, true)
+    test.assert_eq(dec("7ff0000000000000", ipfixie.IPFIX_T_FLOAT64).f, 0.0)
+    test.case("a float64 may be sent in four bytes as a float32 (RFC 7011 section 6.2)")
+    test.assert_eq(dec("3fc00000", ipfixie.IPFIX_T_FLOAT64).f, 1.5)
+    test.case("any other length is not a float")
+    test.assert_eq(dec("3fc000", ipfixie.IPFIX_T_FLOAT32).ok, false)
+    test.assert_eq(dec("3fc000000000", ipfixie.IPFIX_T_FLOAT64).ok, false)
+
+// ── The other types ─────────────────────────────────────────────────
+
+@test
+fn test_boolean_is_one_or_two() [io]
+    let t = dec("01", ipfixie.IPFIX_T_BOOLEAN)
+    test.assert_eq(t.ok, true)
+    test.assert_eq(t.u, 1)
+    let f = dec("02", ipfixie.IPFIX_T_BOOLEAN)
+    test.assert_eq(f.ok, true)
+    test.assert_eq(f.u, 0)
+    test.assert_eq(dec("00", ipfixie.IPFIX_T_BOOLEAN).ok, false)
+    test.assert_eq(dec("03", ipfixie.IPFIX_T_BOOLEAN).ok, false)
+    test.assert_eq(dec("0101", ipfixie.IPFIX_T_BOOLEAN).ok, false)
+
+@test
+fn test_mac_and_ip_addresses() [io]
+    let mac = dec("001122334455", ipfixie.IPFIX_T_MAC)
+    test.assert_eq(mac.ok, true)
+    test.assert_eq(mac.u, 0x001122334455)
+    test.assert_eq(dec("0011223344", ipfixie.IPFIX_T_MAC).ok, false)
+    let a = dec("c0000201", ipfixie.IPFIX_T_IPV4)
+    test.assert_eq(a.ok, true)
+    test.assert_eq(a.u, 0xC0000201)
+    test.assert_eq(dec("c000020102", ipfixie.IPFIX_T_IPV4).ok, false)
+    test.case("an IPv6 address is 16 bytes named by offset and length")
+    var m = load("ffff" + "20010db8000000000000000000000001")
+    let v6 = ipfixie.decode_value(var m, 2, 16, ipfixie.IPFIX_T_IPV6)
+    test.assert_eq(v6.ok, true)
+    test.assert_eq(v6.at, 2)
+    test.assert_eq(v6.len, 16)
+    test.assert_eq(ipfixmsg.u32_at(var m, v6.at), 0x20010db8)
+    test.assert_eq(ipfixie.decode_value(var m, 2, 15, ipfixie.IPFIX_T_IPV6).ok, false)
+
+@test
+fn test_strings_octet_arrays_and_wide_numbers_are_named_by_offset() [io]
+    var m = load("00" + "657468" + "ff")
+    let s = ipfixie.decode_value(var m, 1, 3, ipfixie.IPFIX_T_STRING)
+    test.assert_eq(s.ok, true)
+    test.assert_eq(s.at, 1)
+    test.assert_eq(s.len, 3)
+    let o = ipfixie.decode_value(var m, 0, 5, ipfixie.IPFIX_T_OCTETS)
+    test.assert_eq(o.ok, true)
+    test.assert_eq(o.len, 5)
+    test.assert_eq(ipfixie.decode_value(var m, 0, 0, ipfixie.IPFIX_T_STRING).len, 0)
+    test.assert_eq(ipfixie.decode_value(var m, 0, 0, ipfixie.IPFIX_T_STRING).ok, true)
+    var w = load("00".repeat(32))
+    test.assert_eq(ipfixie.decode_value(var w, 0, 32, ipfixie.IPFIX_T_UNSIGNED256).ok, true)
+    test.assert_eq(ipfixie.decode_value(var w, 0, 31, ipfixie.IPFIX_T_UNSIGNED256).ok, false)
+    test.assert_eq(ipfixie.decode_value(var w, 0, 4, ipfixie.IPFIX_T_SUB_TEMPLATE_LIST).ok, true)
+
+@test
+fn test_a_field_outside_the_message_is_not_ok() [io]
+    var m = load("01020304")
+    test.assert_eq(ipfixie.decode_value(var m, 2, 4, ipfixie.IPFIX_T_UNSIGNED32).ok, false)
+    test.assert_eq(ipfixie.decode_value(var m, -1, 2, ipfixie.IPFIX_T_UNSIGNED16).ok, false)
+    test.assert_eq(ipfixie.decode_value(var m, 0, -1, ipfixie.IPFIX_T_UNSIGNED16).ok, false)
+    test.assert_eq(ipfixie.decode_value(var m, 0, 4, ipfixie.IPFIX_T_UNSIGNED32).ok, true)
+
+@test
+fn test_time_stamps() [io]
+    test.case("dateTimeSeconds: 1,700,000,000 seconds since 1970")
+    let s = dec("6553f100", ipfixie.IPFIX_T_DATETIME_SECONDS)
+    test.assert_eq(s.ok, true)
+    test.assert_eq(s.u, 1700000000)
+    test.case("dateTimeMilliseconds: 1,700,000,000,123")
+    let ms = dec("0000018bcfe5687b", ipfixie.IPFIX_T_DATETIME_MILLISECONDS)
+    test.assert_eq(ms.u, 1700000000123)
+    test.case("dateTimeMicroseconds and Nanoseconds are NTP timestamps: seconds since 1900 and a fraction of 2^-32")
+    let ntp = dec("e8fe6f8080000000", ipfixie.IPFIX_T_DATETIME_MICROSECONDS)
+    test.assert_eq(ntp.ok, true)
+    test.assert_eq(ntp.hi, 3908988800)
+    test.assert_eq(ntp.lo, 0x80000000)
+    test.assert_eq(ipfixie.ntp_unix_seconds(ntp.hi), 1700000000)
+    test.assert_eq(ipfixie.ntp_nanoseconds(ntp.lo), 500000000)
+    test.assert_eq(ipfixie.ntp_nanoseconds(0), 0)
+    test.assert_eq(ipfixie.ntp_nanoseconds(0x40000000), 250000000)
+    test.assert_eq(dec("e8fe6f8080000000", ipfixie.IPFIX_T_DATETIME_NANOSECONDS).ok, true)
+    test.assert_eq(dec("e8fe6f80", ipfixie.IPFIX_T_DATETIME_NANOSECONDS).ok, false)
+
+// ── The basicList of RFC 6313 ───────────────────────────────────────
+
+@test
+fn test_a_basic_list_of_ports_has_fixed_length_elements() [io]
+    //   04                       semantic allOf (4)
+    //   0007                     element: sourceTransportPort
+    //   0002                     element length 2
+    //   0050 01bb 1f90           80, 443, 8080
+    var m = load("04" + "0007" + "0002" + "0050" + "01bb" + "1f90")
+    test.assert_eq(ipfixie.basic_list_header_len(var m, 0), 5)
+    test.assert_eq(ipfixie.basic_list_semantic(var m, 0), ipfixie.IPFIX_LIST_ALL_OF)
+    test.assert_eq(ipfixie.basic_list_element_id(var m, 0), 7)
+    test.assert_eq(ipfixie.basic_list_enterprise(var m, 0), 0)
+    test.assert_eq(ipfixie.basic_list_element_length(var m, 0), 2)
+    test.assert_eq(ipfixie.basic_list_count(var m, 0, m.len()), 3)
+    test.assert_eq(ipfixie.basic_list_value(var m, 0, m.len(), 0).u, 80)
+    test.assert_eq(ipfixie.basic_list_value(var m, 0, m.len(), 1).u, 443)
+    test.assert_eq(ipfixie.basic_list_value(var m, 0, m.len(), 2).u, 8080)
+    test.assert_eq(ipfixie.basic_list_value(var m, 0, m.len(), 2).kind, ipfixie.IPFIX_T_UNSIGNED16)
+    test.assert_eq(ipfixie.basic_list_value(var m, 0, m.len(), 3).ok, false)
+    test.assert_eq(ipfixie.basic_list_value(var m, 0, m.len(), -1).ok, false)
+    test.assert_eq(ipfixie.basic_list_element(var m, 0, m.len(), 1).at, 7)
+    test.assert_eq(ipfixie.basic_list_element(var m, 0, m.len(), 3).at, -1)
+
+@test
+fn test_a_basic_list_of_variable_length_elements() [io]
+    //   03                       semantic oneOrMoreOf
+    //   0052                     element: interfaceName (string)
+    //   ffff                     elements carry their own lengths
+    //   03 616263                "abc"
+    //   ff 0002 6465             "de" in the three-byte form
+    var m = load("03" + "0052" + "ffff" + "03" + "616263" + "ff" + "0002" + "6465")
+    test.assert_eq(ipfixie.basic_list_semantic(var m, 0), ipfixie.IPFIX_LIST_ONE_OR_MORE_OF)
+    test.assert_eq(ipfixie.basic_list_element_length(var m, 0), 65535)
+    test.assert_eq(ipfixie.basic_list_count(var m, 0, m.len()), 2)
+    let a = ipfixie.basic_list_value(var m, 0, m.len(), 0)
+    test.assert_eq(a.kind, ipfixie.IPFIX_T_STRING)
+    test.assert_eq(a.len, 3)
+    test.assert_eq(a.at, 6)
+    let b = ipfixie.basic_list_value(var m, 0, m.len(), 1)
+    test.assert_eq(b.len, 2)
+    test.assert_eq(ipfixmsg.u8_at(var m, b.at), 0x64)
+
+    test.case("an element that runs past the list ends it")
+    var cut = load("03" + "0052" + "ffff" + "09" + "616263")
+    test.assert_eq(ipfixie.basic_list_count(var cut, 0, cut.len()), 0)
+
+@test
+fn test_a_basic_list_of_an_enterprise_element_is_bytes() [io]
+    //   02                       semantic exactlyOneOf
+    //   8001                     element 1 of an enterprise
+    //   0004                     length 4
+    //   00007ed9                 enterprise number 32473
+    //   aabbccdd                 one element
+    var m = load("02" + "8001" + "0004" + "00007ed9" + "aabbccdd")
+    test.assert_eq(ipfixie.basic_list_header_len(var m, 0), 9)
+    test.assert_eq(ipfixie.basic_list_element_id(var m, 0), 1)
+    test.assert_eq(ipfixie.basic_list_enterprise(var m, 0), 32473)
+    test.assert_eq(ipfixie.basic_list_count(var m, 0, m.len()), 1)
+    let e = ipfixie.basic_list_value(var m, 0, m.len(), 0)
+    test.assert_eq(e.kind, ipfixie.IPFIX_T_OCTETS)
+    test.assert_eq(e.len, 4)
+    test.assert_eq(e.at, 9)
+
+@test
+fn test_a_basic_list_that_is_not_in_the_message_has_no_elements() [io]
+    var m = load("04" + "0007" + "0002" + "0050")
+    test.assert_eq(ipfixie.basic_list_count(var m, 0, 100), 0)
+    test.assert_eq(ipfixie.basic_list_count(var m, 0, 3), 0)
+    test.assert_eq(ipfixie.basic_list_count(var m, 0, m.len()), 1)
+    test.assert_eq(ipfixie.IPFIX_LIST_UNDEFINED, 0)
+    test.assert_eq(ipfixie.IPFIX_LIST_NONE_OF, 1)
+    test.assert_eq(ipfixie.IPFIX_LIST_EXACTLY_ONE_OF, 2)
+    test.assert_eq(ipfixie.IPFIX_LIST_ORDERED, 5)

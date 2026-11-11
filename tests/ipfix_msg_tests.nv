@@ -1,0 +1,249 @@
+// ipfix_msg_tests.nv — the message, set and field specifier layers of
+// IPFIX, NetFlow version 9 and version 5, byte by byte.
+//
+// The IPFIX messages are the encoding examples of RFC 7011 appendix A,
+// each wrapped in the message header that appendix A.1 shows the fields of
+// and gives no values for; the values (export time 1,700,000,000, domain
+// 1) are chosen here.  Each vector names its fields beside the bytes that
+// carry them.
+
+use std.test
+use std.bytes
+use std.str
+use ipfixmsg
+
+// A message from hexadecimal text.
+fn load(hex: Str) -> Vec[u8; 1500]
+    var m: Vec[u8; 1500] = Vec.new()
+    for b in bytes.to_byte_list(bytes.from_hex(hex) ?? bytes.zeros(0))
+        let _p = m.push(b)
+    m
+
+// The message header of appendix A.1 with the length `len`:
+//   000a                      version 10
+//   LLLL                      length
+//   6553f100                  export time 1,700,000,000
+//   00000000                  sequence number 0
+//   00000001                  observation domain 1
+fn header_hex(len: Str) -> Str
+    "000a" + len + "6553f100" + "00000000" + "00000001"
+
+// Appendix A.2.1: the Template Set of template 256 with five IANA
+// elements, 28 bytes.
+//   0002 001c                       Set ID 2, length 28
+//   0100 0005                       template 256, five fields
+//   0008 0004                       sourceIPv4Address, 4 bytes
+//   000c 0004                       destinationIPv4Address, 4
+//   000f 0004                       ipNextHopIPv4Address, 4
+//   0002 0004                       packetDeltaCount, 4
+//   0001 0004                       octetDeltaCount, 4
+fn template_set_hex() -> Str
+    "0002001c" + "01000005" + "00080004" + "000c0004" + "000f0004" + "00020004" + "00010004"
+
+// Appendix A.3: the Data Set of three Flow Records, 64 bytes, no padding.
+fn data_set_hex() -> Str
+    "01000040" + "c000020c" + "c00002fe" + "c0000201" + "00001391" + "00518c81" + "c000021b" + "c0000217" + "c0000202" + "000002ec" + "0005ef46" + "c0000238" + "c0000241" + "c0000203" + "00000005" + "00001986"
+
+// A message of the Template Set and the Data Set: 16 + 28 + 64 = 108 bytes.
+fn message_hex() -> Str
+    header_hex("006c") + template_set_hex() + data_set_hex()
+
+@test
+fn test_the_header_of_the_appendix_a_message() [io]
+    var m = load(message_hex())
+    test.assert_eq(m.len(), 108)
+    test.assert_eq(ipfixmsg.version(var m), 10)
+    test.assert_eq(ipfixmsg.ipfix_length(var m), 108)
+    test.assert_eq(ipfixmsg.ipfix_export_time(var m), 1700000000)
+    test.assert_eq(ipfixmsg.ipfix_sequence(var m), 0)
+    test.assert_eq(ipfixmsg.ipfix_domain(var m), 1)
+    test.assert_eq(ipfixmsg.domain(var m), 1)
+    test.assert_eq(ipfixmsg.header_len(var m), 16)
+    test.assert_eq(ipfixmsg.validate(var m), ipfixmsg.IPFIX_FAULT_NONE)
+
+@test
+fn test_the_sets_of_the_appendix_a_message_are_walked() [io]
+    var m = load(message_hex())
+    test.assert_eq(ipfixmsg.set_count(var m), 2)
+    let t = ipfixmsg.first_set(var m)
+    test.assert_eq(t, 16)
+    test.assert_eq(ipfixmsg.set_id(var m, t), ipfixmsg.IPFIX_SET_TEMPLATE)
+    test.assert_eq(ipfixmsg.set_length(var m, t), 28)
+    let d = ipfixmsg.next_set(var m, t)
+    test.assert_eq(d, 44)
+    test.assert_eq(ipfixmsg.set_id(var m, d), 256)
+    test.assert_eq(ipfixmsg.set_length(var m, d), 64)
+    test.assert_eq(ipfixmsg.next_set(var m, d), -1)
+
+    test.case("the template record's field specifiers, read from the wire")
+    let f0 = ipfixmsg.read_field(var m, 24)
+    test.assert_eq(f0.id as Int, 8)
+    test.assert_eq(f0.length as Int, 4)
+    test.assert_eq(f0.enterprise as Int, 0)
+    test.assert_eq(ipfixmsg.field_wire_len(var m, 24), 4)
+
+@test
+fn test_an_enterprise_field_specifier_is_eight_bytes() [io]
+    // Appendix A.2.2: "1| 15" with length 4 and enterprise number 32473.
+    var m = load("800f0004" + "00007ed9")
+    test.assert_eq(ipfixmsg.field_wire_len(var m, 0), 8)
+    let f = ipfixmsg.read_field(var m, 0)
+    test.assert_eq(f.id as Int, 15)
+    test.assert_eq(f.length as Int, 4)
+    test.assert_eq(f.enterprise as Int, 32473)
+
+    test.case("a specifier cut off after its enterprise bit reads the missing number as zero")
+    var cut = load("800f0004")
+    test.assert_eq(ipfixmsg.read_field(var cut, 0).enterprise as Int, 0)
+
+    test.case("the constructor keeps 15 bits of identifier and 16 of length")
+    let g = ipfixmsg.field(0x8123, 0x1FFFF, 0x1FFFFFFFF)
+    test.assert_eq(g.id as Int, 0x0123)
+    test.assert_eq(g.length as Int, 0xFFFF)
+    test.assert_eq(g.enterprise as Int, 0xFFFFFFFF)
+
+@test
+fn test_a_message_is_refused_for_the_fault_it_has() [io]
+    test.case("shorter than a version")
+    var none = load("")
+    test.assert_eq(ipfixmsg.validate(var none), ipfixmsg.IPFIX_FAULT_SHORT)
+    var one = load("00")
+    test.assert_eq(ipfixmsg.validate(var one), ipfixmsg.IPFIX_FAULT_SHORT)
+    test.case("a version that is not 5, 9 or 10")
+    var v = load("000b0010" + "00".repeat(12))
+    test.assert_eq(ipfixmsg.validate(var v), ipfixmsg.IPFIX_FAULT_VERSION)
+    test.case("shorter than the header of its version")
+    var s10 = load("000a0010" + "00".repeat(8))
+    test.assert_eq(ipfixmsg.validate(var s10), ipfixmsg.IPFIX_FAULT_SHORT)
+    var s9 = load("0009" + "00".repeat(10))
+    test.assert_eq(ipfixmsg.validate(var s9), ipfixmsg.IPFIX_FAULT_SHORT)
+    var s5 = load("0005" + "00".repeat(10))
+    test.assert_eq(ipfixmsg.validate(var s5), ipfixmsg.IPFIX_FAULT_SHORT)
+    test.case("an IPFIX length field that is not the length of the message")
+    var l = load(header_hex("006d") + template_set_hex() + data_set_hex())
+    test.assert_eq(ipfixmsg.validate(var l), ipfixmsg.IPFIX_FAULT_LENGTH)
+    test.case("a set that runs past the end")
+    var r = load(header_hex("0018") + "0002" + "0030" + "01000005")
+    test.assert_eq(ipfixmsg.validate(var r), ipfixmsg.IPFIX_FAULT_SET)
+    test.case("a set shorter than its header")
+    var t = load(header_hex("0018") + "0002" + "0002" + "00000000")
+    test.assert_eq(ipfixmsg.validate(var t), ipfixmsg.IPFIX_FAULT_SET)
+    test.case("sets that stop short of the end of the message")
+    var u = load(header_hex("001a") + "0002" + "0008" + "01000000" + "0000")
+    test.assert_eq(ipfixmsg.validate(var u), ipfixmsg.IPFIX_FAULT_SET)
+    test.case("a message with no sets is valid")
+    var e = load(header_hex("0010"))
+    test.assert_eq(ipfixmsg.validate(var e), ipfixmsg.IPFIX_FAULT_NONE)
+    test.assert_eq(ipfixmsg.set_count(var e), 0)
+    test.assert_eq(ipfixmsg.first_set(var e), -1)
+
+@test
+fn test_the_fault_names() [io]
+    test.assert_eq(ipfixmsg.fault_name(0), "no fault")
+    test.assert_eq(ipfixmsg.fault_name(1), "the message is shorter than its header")
+    test.assert_eq(ipfixmsg.fault_name(2), "the version is not 5, 9 or 10")
+    test.assert_eq(ipfixmsg.fault_name(3), "the length field is not the length of the message")
+    test.assert_eq(ipfixmsg.fault_name(4), "a set runs past the end of the message or is shorter than its header")
+    test.assert_eq(ipfixmsg.fault_name(9), "unknown fault")
+
+@test
+fn test_every_prefix_of_a_message_is_read_without_a_trap() [io]
+    var full = load(message_hex())
+    for n in 0..full.len()
+        var cut: Vec[u8; 1500] = Vec.new()
+        for i in 0..n
+            let _p = cut.push(full[i])
+        let _v = ipfixmsg.validate(var cut)
+        let _a = ipfixmsg.first_set(var cut)
+        let _b = ipfixmsg.set_count(var cut)
+        let _c = ipfixmsg.next_set(var cut, 16)
+        let _d = ipfixmsg.domain(var cut)
+    test.assert_eq(full.len(), 108)
+
+@test
+fn test_next_set_stops_at_a_malformed_set() [io]
+    test.case("a set whose length is past the end")
+    var m = load(header_hex("0018") + "0002" + "0030" + "01000005")
+    test.assert_eq(ipfixmsg.next_set(var m, 16), -1)
+    test.assert_eq(ipfixmsg.set_count(var m), 0)
+    test.case("a set shorter than four bytes")
+    var s = load(header_hex("0018") + "0002" + "0002" + "00000000")
+    test.assert_eq(ipfixmsg.next_set(var s, 16), -1)
+    test.case("an offset outside the message")
+    var ok = load(message_hex())
+    test.assert_eq(ipfixmsg.next_set(var ok, -1), -1)
+    test.assert_eq(ipfixmsg.next_set(var ok, 5000), -1)
+    test.case("a trailing byte or two that is no set header is left alone")
+    var t = load(header_hex("0016") + "0002" + "0004" + "0000")
+    test.assert_eq(ipfixmsg.next_set(var t, 16), -1)
+
+// ── NetFlow version 9 ───────────────────────────────────────────────
+
+// A version 9 export packet, written out by hand.
+//   0009 0004                 version 9, four records (one template, two data, one more)
+//   00002710                  system uptime 10,000 ms
+//   6553f100                  UNIX seconds 1,700,000,000
+//   00000007                  sequence number 7
+//   00000064                  source identifier 100
+//   0000 0018                 Template FlowSet 0, length 24
+//     0100 0004                 template 256, four fields
+//     0001 0004                 IN_BYTES (1), 4 bytes
+//     0002 0004                 IN_PKTS (2), 4 bytes
+//     0004 0001                 PROTOCOL (4), 1 byte
+//     0007 0002                 L4_SRC_PORT (7), 2 bytes
+//   0100 001c                 data FlowSet 256, length 28
+//     000003e8 00000005 06 0050     1000 bytes, 5 packets, protocol 6, port 80
+//     000007d0 0000000a 11 0035     2000 bytes, 10 packets, protocol 17, port 53
+//     0000                          padding to four bytes
+fn nf9_hex() -> Str
+    "0009" + "0004" + "00002710" + "6553f100" + "00000007" + "00000064" + "00000018" + "01000004" + "00010004" + "00020004" + "00040001" + "00070002" + "0100001c" + "000003e8" + "00000005" + "06" + "0050" + "000007d0" + "0000000a" + "11" + "0035" + "0000"
+
+@test
+fn test_the_netflow_9_header_is_read() [io]
+    var m = load(nf9_hex())
+    test.assert_eq(m.len(), 20 + 24 + 28)
+    test.assert_eq(ipfixmsg.version(var m), 9)
+    test.assert_eq(ipfixmsg.header_len(var m), 20)
+    test.assert_eq(ipfixmsg.nf9_count(var m), 4)
+    test.assert_eq(ipfixmsg.nf9_sys_uptime(var m), 10000)
+    test.assert_eq(ipfixmsg.nf9_unix_secs(var m), 1700000000)
+    test.assert_eq(ipfixmsg.nf9_sequence(var m), 7)
+    test.assert_eq(ipfixmsg.nf9_source_id(var m), 100)
+    test.assert_eq(ipfixmsg.domain(var m), 100)
+    test.assert_eq(ipfixmsg.validate(var m), ipfixmsg.IPFIX_FAULT_NONE)
+    test.assert_eq(ipfixmsg.set_count(var m), 2)
+    let t = ipfixmsg.first_set(var m)
+    test.assert_eq(t, 20)
+    test.assert_eq(ipfixmsg.set_id(var m, t), ipfixmsg.NF9_SET_TEMPLATE)
+    test.assert_eq(ipfixmsg.set_id(var m, ipfixmsg.next_set(var m, t)), 256)
+
+@test
+fn test_a_version_9_message_whose_sets_do_not_tile_is_refused() [io]
+    var m = load("0009" + "0001" + "00002710" + "6553f100" + "00000007" + "00000064" + "0000" + "0030" + "01000004")
+    test.assert_eq(ipfixmsg.validate(var m), ipfixmsg.IPFIX_FAULT_SET)
+
+// ── NetFlow version 5 ───────────────────────────────────────────────
+
+@test
+fn test_a_version_5_datagram_is_validated_by_its_record_count() [io]
+    // 24 bytes of header and one record of 48 bytes.
+    var good = load("0005" + "0001" + "00".repeat(20) + "00".repeat(48))
+    test.assert_eq(good.len(), 72)
+    test.assert_eq(ipfixmsg.validate(var good), ipfixmsg.IPFIX_FAULT_NONE)
+    test.assert_eq(ipfixmsg.header_len(var good), 24)
+    test.assert_eq(ipfixmsg.first_set(var good), -1)
+    test.assert_eq(ipfixmsg.set_count(var good), 0)
+    test.case("a count of two with one record's bytes")
+    var bad = load("0005" + "0002" + "00".repeat(20) + "00".repeat(48))
+    test.assert_eq(ipfixmsg.validate(var bad), ipfixmsg.IPFIX_FAULT_LENGTH)
+    test.case("the domain of a version 5 datagram is its engine type and engine id")
+    var e = load("0005" + "0000" + "00".repeat(16) + "0207" + "0000")
+    test.assert_eq(ipfixmsg.domain(var e), 0x0207)
+
+@test
+fn test_the_header_length_of_a_version_the_package_does_not_read_is_zero() [io]
+    var m = load("000b0010" + "00".repeat(12))
+    test.assert_eq(ipfixmsg.header_len(var m), 0)
+    test.assert_eq(ipfixmsg.first_set(var m), -1)
+    var none: Vec[u8; 1500] = Vec.new()
+    test.assert_eq(ipfixmsg.header_len(var none), 0)

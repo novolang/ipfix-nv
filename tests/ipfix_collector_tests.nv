@@ -1,0 +1,636 @@
+// ipfix_collector_tests.nv — the collecting process: templates kept per
+// transport session and observation domain, options templates, template
+// withdrawal, variable-length fields, padding, NetFlow version 9
+// flowsets, and the limits of the table.
+//
+// The IPFIX vectors are the encoding examples of RFC 7011 appendix A,
+// each put in a message header whose fields appendix A.1 names and whose
+// values are chosen here.  The NetFlow version 9 vectors are written out
+// by hand from RFC 3954 section 5 and 6.
+
+use std.test
+use std.bytes
+use std.str
+use ipfixmsg
+use ipfixie
+use ipfixcol
+
+// A message from hexadecimal text.
+fn load(hex: Str) -> Vec[u8; 1500]
+    var m: Vec[u8; 1500] = Vec.new()
+    for b in bytes.to_byte_list(bytes.from_hex(hex) ?? bytes.zeros(0))
+        let _p = m.push(b)
+    m
+
+// One hexadecimal digit.
+fn hexd(n: Int) -> Str
+    str.slice("0123456789abcdef", n, n + 1)
+
+// `n` as `digits` hexadecimal digits.
+fn hex(n: Int, digits: Int) -> Str
+    var s = ""
+    for i in 0..digits
+        s = s + hexd((n >> (4 * (digits - 1 - i))) & 15)
+    s
+
+// The hexadecimal length of text that is hexadecimal, in bytes.
+fn blen(h: Str) -> Int
+    str.len(h) / 2
+
+// An IPFIX message in observation domain `domain` with sequence number
+// `seq` made of the sets in `sets`.
+fn msg(domain: Int, seq: Int, sets: Str) -> Str
+    "000a" + hex(16 + blen(sets), 4) + "6553f100" + hex(seq, 8) + hex(domain, 8) + sets
+
+// A set with identifier `id` holding `body`.
+fn set(id: Int, body: Str) -> Str
+    hex(id, 4) + hex(4 + blen(body), 4) + body
+
+// Appendix A.2.1: template 256 with five IANA elements.
+fn template_256() -> Str
+    "01000005" + "00080004" + "000c0004" + "000f0004" + "00020004" + "00010004"
+
+// Appendix A.3: the three flow records of the data set.
+fn flows() -> Str
+    "c000020c" + "c00002fe" + "c0000201" + "00001391" + "00518c81" + "c000021b" + "c0000217" + "c0000202" + "000002ec" + "0005ef46" + "c0000238" + "c0000241" + "c0000203" + "00000005" + "00001986"
+
+// ── Appendix A: the template and the data set ───────────────────────
+
+@test
+fn test_the_appendix_a_template_and_flows_are_decoded() [io]
+    var col = ipfixcol.collector_new()
+    var m = load(msg(1, 0, set(2, template_256()) + set(256, flows())))
+    test.assert_eq(m.len(), 108)
+    test.assert_eq(ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var m),
+        ipfixmsg.IPFIX_FAULT_NONE)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+
+    test.case("the template is held under its session, domain and identifier")
+    let idx = ipfixcol.collector_find(var col, 7, 1, 10, 256)
+    test.assert_eq(idx >= 0, true)
+    test.assert_eq(ipfixcol.template_id(var col, idx), 256)
+    test.assert_eq(ipfixcol.template_version(var col, idx), 10)
+    test.assert_eq(ipfixcol.template_field_count(var col, idx), 5)
+    test.assert_eq(ipfixcol.template_is_options(var col, idx), false)
+    test.assert_eq(ipfixcol.template_scope_count(var col, idx), 0)
+    test.assert_eq(ipfixcol.template_field_id(var col, idx, 0), 8)
+    test.assert_eq(ipfixcol.template_field_id(var col, idx, 2), 15)
+    test.assert_eq(ipfixcol.template_field_id(var col, idx, 3), 2)
+    test.assert_eq(ipfixcol.template_field_id(var col, idx, 4), 1)
+    test.assert_eq(ipfixcol.template_field_length(var col, idx, 4), 4)
+    test.assert_eq(ipfixcol.template_field_enterprise(var col, idx, 4), 0)
+    test.assert_eq(ipfixcol.template_field_type(var col, idx, 0), ipfixie.IPFIX_T_IPV4)
+    test.assert_eq(ipfixcol.template_field_type(var col, idx, 3), ipfixie.IPFIX_T_UNSIGNED64)
+    test.assert_eq(ipfixcol.template_field_is_scope(var col, idx, 0), false)
+
+    test.case("the data set is found by its template and holds three records")
+    let set_at = ipfixmsg.next_set(var m, ipfixmsg.first_set(var m))
+    test.assert_eq(set_at, 44)
+    test.assert_eq(ipfixcol.data_template(var col, 7, var m, set_at), idx)
+    test.assert_eq(ipfixcol.data_template(var col, 7, var m, ipfixmsg.first_set(var m)), -1)
+    test.assert_eq(ipfixcol.record_count(var m, var col, idx, set_at), 3)
+    let r0 = ipfixcol.record_first(var m, var col, idx, set_at)
+    test.assert_eq(r0, 48)
+    test.assert_eq(ipfixcol.record_size(var m, var col, idx, set_at, r0), 20)
+    let r1 = ipfixcol.record_next(var m, var col, idx, set_at, r0)
+    test.assert_eq(r1, 68)
+    let r2 = ipfixcol.record_next(var m, var col, idx, set_at, r1)
+    test.assert_eq(r2, 88)
+    test.assert_eq(ipfixcol.record_next(var m, var col, idx, set_at, r2), -1)
+
+    test.case("the fields of the first record: 192.0.2.12 to 192.0.2.254 via 192.0.2.1, 5009 packets, 5344385 octets")
+    let src = ipfixcol.field_value(var m, var col, idx, set_at, r0, 0)
+    test.assert_eq(src.ok, true)
+    test.assert_eq(src.kind, ipfixie.IPFIX_T_IPV4)
+    test.assert_eq(src.u, 0xC000020C)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r0, 1).u, 0xC00002FE)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r0, 2).u, 0xC0000201)
+    let pk = ipfixcol.field_value(var m, var col, idx, set_at, r0, 3)
+    test.assert_eq(pk.kind, ipfixie.IPFIX_T_UNSIGNED64)
+    test.assert_eq(pk.u, 5009)
+    test.assert_eq(pk.lo, 5009)
+    test.assert_eq(pk.hi, 0)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r0, 4).u, 5344385)
+
+    test.case("the second and third records")
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r1, 0).u, 0xC000021B)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r1, 3).u, 748)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r1, 4).u, 388934)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r2, 3).u, 5)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r2, 4).u, 6534)
+
+    test.case("a field that the template does not have")
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r0, 5).ok, false)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r0, -1).ok, false)
+    test.assert_eq(ipfixcol.field_span(var m, var col, idx, set_at, r0, 5).at, -1)
+
+@test
+fn test_padding_after_the_last_record_is_not_a_record() [io]
+    var col = ipfixcol.collector_new()
+    var m = load(msg(1, 0, set(2, template_256()) + set(256, flows() + "000000")))
+    let _r = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var m)
+    let idx = ipfixcol.collector_find(var col, 7, 1, 10, 256)
+    let set_at = ipfixmsg.next_set(var m, ipfixmsg.first_set(var m))
+    test.assert_eq(ipfixmsg.set_length(var m, set_at), 67)
+    test.assert_eq(ipfixcol.record_count(var m, var col, idx, set_at), 3)
+
+    test.case("a data set of no records, and one shorter than a record")
+    var empty = load(msg(1, 0, set(256, "")))
+    let e = ipfixmsg.first_set(var empty)
+    test.assert_eq(ipfixcol.record_first(var empty, var col, idx, e), -1)
+    test.assert_eq(ipfixcol.record_count(var empty, var col, idx, e), 0)
+    var shorty = load(msg(1, 0, set(256, "c000020cc00002fe")))
+    test.assert_eq(ipfixcol.record_count(var shorty, var col, idx, ipfixmsg.first_set(var shorty)), 0)
+
+// ── Sessions, domains and the table ─────────────────────────────────
+
+@test
+fn test_templates_are_kept_per_session_and_per_domain() [io]
+    var col = ipfixcol.collector_new()
+    // Template 256 in domain 1 on session 7, and the same identifier in
+    // domain 2 on session 7 with one field fewer, and in domain 1 on
+    // session 8 with the original fields.
+    var a = load(msg(1, 0, set(2, template_256())))
+    var b = load(msg(2, 0, set(2, "01000001" + "00080004")))
+    var c = load(msg(1, 0, set(2, template_256())))
+    let _ra = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var a)
+    let _rb = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var b)
+    let _rc = ipfixcol.collector_receive(var col, 8, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var c)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 3)
+    let i1 = ipfixcol.collector_find(var col, 7, 1, 10, 256)
+    let i2 = ipfixcol.collector_find(var col, 7, 2, 10, 256)
+    let i3 = ipfixcol.collector_find(var col, 8, 1, 10, 256)
+    test.assert_eq(i1 != i2 and i2 != i3 and i1 != i3, true)
+    test.assert_eq(ipfixcol.template_field_count(var col, i1), 5)
+    test.assert_eq(ipfixcol.template_field_count(var col, i2), 1)
+    test.assert_eq(ipfixcol.template_field_count(var col, i3), 5)
+    test.assert_eq(ipfixcol.collector_find(var col, 9, 1, 10, 256), -1)
+    test.assert_eq(ipfixcol.collector_find(var col, 7, 3, 10, 256), -1)
+    test.assert_eq(ipfixcol.collector_find(var col, 7, 1, 10, 257), -1)
+
+    test.case("a data set in a domain with no template finds none")
+    var d = load(msg(3, 0, set(256, flows())))
+    test.assert_eq(ipfixcol.data_template(var col, 7, var d, ipfixmsg.first_set(var d)), -1)
+
+@test
+fn test_a_template_with_the_same_definition_is_refreshed_not_redefined() [io]
+    var col = ipfixcol.collector_new()
+    var a = load(msg(1, 0, set(2, template_256())))
+    let _r1 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var a)
+    let _r2 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_UDP, 5000, var a)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+    test.assert_eq(col.redefined, 0)
+
+    test.case("and its age is counted from the last refresh")
+    test.assert_eq(ipfixcol.collector_expire(var col, 5500, 1000), 0)
+    test.assert_eq(ipfixcol.collector_expire(var col, 6001, 1000), 1)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 0)
+
+@test
+fn test_a_different_definition_under_the_same_name_replaces_the_template() [io]
+    var col = ipfixcol.collector_new()
+    var a = load(msg(1, 0, set(2, template_256())))
+    var b = load(msg(1, 0, set(2, "01000002" + "00080004" + "000c0004")))
+    var c = load(msg(1, 0, set(2, "01000005" + "00080004" + "000c0004" + "000f0004" + "00020004" + "00010008")))
+    let _r1 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var a)
+    let _r2 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1001, var b)
+    test.assert_eq(col.redefined, 1)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+    test.assert_eq(ipfixcol.template_field_count(var col, ipfixcol.collector_find(var col, 7, 1, 10, 256)), 2)
+    test.case("a change of one field's length is a different definition too")
+    let _r3 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1002, var a)
+    let _r4 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1003, var c)
+    test.assert_eq(col.redefined, 3)
+    test.assert_eq(ipfixcol.template_field_length(var col, ipfixcol.collector_find(var col, 7, 1, 10, 256), 4), 8)
+    test.case("a change of a field's identifier too")
+    var d = load(msg(1, 0, set(2, "01000005" + "00080004" + "000c0004" + "000f0004" + "00020004" + "00030008")))
+    let _r5 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1004, var d)
+    test.assert_eq(col.redefined, 4)
+
+@test
+fn test_a_ninth_template_does_not_fit_the_table() [io]
+    var col = ipfixcol.collector_new()
+    for i in 0..8
+        var m = load(msg(1, 0, set(2, hex(256 + i, 4) + "0001" + "00080004")))
+        let _r = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var m)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 8)
+    test.assert_eq(col.dropped, 0)
+    var extra = load(msg(1, 0, set(2, "0200" + "0001" + "00080004")))
+    let _x = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var extra)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 8)
+    test.assert_eq(col.dropped, 1)
+    test.case("a template that is already held can still be refreshed when the table is full")
+    var again = load(msg(1, 0, set(2, hex(256, 4) + "0001" + "00080004")))
+    let _y = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 2000, var again)
+    test.assert_eq(col.dropped, 1)
+    test.assert_eq(ipfixcol.collector_expire(var col, 2100, 500), 7)
+
+@test
+fn test_templates_the_table_cannot_keep_are_counted_and_skipped() [io]
+    var col = ipfixcol.collector_new()
+    test.case("25 fields is one over the limit")
+    var specs = ""
+    for _ in 0..25
+        specs = specs + "00080004"
+    var big = load(msg(1, 0, set(2, "0100" + "0019" + specs + "0101" + "0001" + "00080004")))
+    let _r = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var big)
+    test.assert_eq(col.dropped, 1)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+    test.assert_eq(ipfixcol.collector_find(var col, 7, 1, 10, 257) >= 0, true)
+    test.case("24 fields is the limit")
+    var specs24 = ""
+    for _ in 0..24
+        specs24 = specs24 + "00080004"
+    var ok = load(msg(1, 0, set(2, "0102" + "0018" + specs24)))
+    let _r2 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var ok)
+    test.assert_eq(ipfixcol.template_field_count(var col, ipfixcol.collector_find(var col, 7, 1, 10, 258)), 24)
+    test.case("a template identifier below 256 is not a template")
+    var low = load(msg(1, 0, set(2, "00ff" + "0001" + "00080004")))
+    let _r3 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var low)
+    test.assert_eq(col.dropped, 2)
+    test.case("a template whose records would be empty, every field of length zero")
+    var zero = load(msg(1, 0, set(2, "0103" + "0001" + "00080000")))
+    let _r4 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var zero)
+    test.assert_eq(col.dropped, 3)
+    test.assert_eq(ipfixcol.collector_find(var col, 7, 1, 10, 259), -1)
+
+@test
+fn test_a_template_record_cut_off_stops_the_set() [io]
+    var col = ipfixcol.collector_new()
+    test.case("a field count that the set cannot hold")
+    var a = load(msg(1, 0, set(2, "0100" + "0005" + "00080004")))
+    let _r = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var a)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 0)
+    test.case("an enterprise specifier whose number is cut off")
+    var b = load(msg(1, 0, set(2, "0100" + "0001" + "800f0004" + "0000")))
+    let _r2 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var b)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 0)
+    test.case("padding after the last template record is left alone")
+    var c = load(msg(1, 0, set(2, "0100" + "0001" + "00080004" + "000000")))
+    let _r3 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var c)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+
+@test
+fn test_a_message_with_a_fault_takes_nothing() [io]
+    var col = ipfixcol.collector_new()
+    var m = load(msg(1, 0, set(2, template_256())) + "00")
+    test.assert_eq(ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var m),
+        ipfixmsg.IPFIX_FAULT_LENGTH)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 0)
+    var v = load("000b0010" + "00".repeat(12))
+    test.assert_eq(ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var v),
+        ipfixmsg.IPFIX_FAULT_VERSION)
+
+@test
+fn test_the_end_of_a_transport_session_forgets_its_templates() [io]
+    var col = ipfixcol.collector_new()
+    var a = load(msg(1, 0, set(2, template_256())))
+    let _r1 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var a)
+    let _r2 = ipfixcol.collector_receive(var col, 8, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var a)
+    test.assert_eq(ipfixcol.collector_end_session(var col, 7), 1)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+    test.assert_eq(ipfixcol.collector_find(var col, 8, 1, 10, 256) >= 0, true)
+    test.assert_eq(ipfixcol.collector_end_session(var col, 7), 0)
+
+// ── Withdrawal (RFC 7011 section 8.1) ───────────────────────────────
+
+@test
+fn test_a_template_withdrawal_removes_the_template() [io]
+    var col = ipfixcol.collector_new()
+    var a = load(msg(1, 0, set(2, template_256() + "0101" + "0001" + "00080004")))
+    let _r1 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var a)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 2)
+
+    test.case("the withdrawal is a Template Record of field count zero")
+    var w = load(msg(1, 0, set(2, "0100" + "0000")))
+    let _r2 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1001, var w)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+    test.assert_eq(col.withdrawn, 1)
+    test.assert_eq(ipfixcol.collector_find(var col, 7, 1, 10, 256), -1)
+    test.assert_eq(ipfixcol.collector_find(var col, 7, 1, 10, 257) >= 0, true)
+
+    test.case("a withdrawal of a template the collector does not hold is ignored")
+    let _r3 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1002, var w)
+    test.assert_eq(col.ignored, 1)
+    test.assert_eq(col.withdrawn, 1)
+
+    test.case("a withdrawal in the wrong domain or session leaves the template")
+    var other = load(msg(2, 0, set(2, "0101" + "0000")))
+    let _r4 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1003, var other)
+    let _r5 = ipfixcol.collector_receive(var col, 9, ipfixcol.IPFIX_TRANSPORT_TCP, 1003, var w)
+    test.assert_eq(ipfixcol.collector_find(var col, 7, 1, 10, 257) >= 0, true)
+    test.assert_eq(col.ignored, 3)
+
+    test.case("the template identifier can be used again for a new template")
+    let _r6 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1004, var a)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 2)
+    test.assert_eq(col.redefined, 0)
+
+@test
+fn test_a_withdrawal_over_udp_does_not_apply() [io]
+    var col = ipfixcol.collector_new()
+    var a = load(msg(1, 0, set(2, template_256())))
+    let _r1 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var a)
+    var w = load(msg(1, 0, set(2, "0100" + "0000")))
+    let _r2 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_UDP, 1001, var w)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+    test.assert_eq(col.ignored, 1)
+
+@test
+fn test_an_all_templates_withdrawal_leaves_the_options_templates() [io]
+    var col = ipfixcol.collector_new()
+    // Templates 256 and 257, and options template 258 with one scope field.
+    var a = load(msg(1,
+        0,
+        set(2, template_256() + "0101" + "0001" + "00080004") + set(3, "0102" + "0002" + "0001" + "008d0004" + "00290002")))
+    let _r1 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_SCTP, 1000, var a)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 3)
+
+    test.case("Set ID 2 with template ID 2 and field count 0 withdraws every template of the domain")
+    var w = load(msg(1, 0, set(2, "0002" + "0000")))
+    let _r2 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_SCTP, 1001, var w)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+    test.assert_eq(col.withdrawn, 2)
+    test.assert_eq(ipfixcol.template_is_options(var col, ipfixcol.collector_find(var col, 7, 1, 10, 258)), true)
+
+    test.case("Set ID 3 with template ID 3 withdraws every options template")
+    var o = load(msg(1, 0, set(3, "0003" + "0000")))
+    let _r3 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_SCTP, 1002, var o)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 0)
+    test.assert_eq(col.withdrawn, 3)
+
+    test.case("an all-templates withdrawal with nothing to withdraw is ignored")
+    let _r4 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_SCTP, 1003, var w)
+    test.assert_eq(col.ignored, 1)
+
+@test
+fn test_a_withdrawal_names_the_kind_of_template() [io]
+    var col = ipfixcol.collector_new()
+    var a = load(msg(1, 0, set(2, template_256()) + set(3, "0102" + "0002" + "0001" + "008d0004" + "00290002")))
+    let _r1 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var a)
+    test.case("a template withdrawn from an options template set is not the options template's")
+    var w = load(msg(1, 0, set(3, "0100" + "0000")))
+    let _r2 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1001, var w)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 2)
+    test.assert_eq(col.ignored, 1)
+    test.case("the options template is withdrawn from an options set by its identifier")
+    var o = load(msg(1, 0, set(3, "0102" + "0000")))
+    let _r3 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1002, var o)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+    test.assert_eq(col.withdrawn, 1)
+
+// ── Options templates (appendix A.4) ────────────────────────────────
+
+@test
+fn test_the_appendix_a_options_templates_are_held() [io]
+    var col = ipfixcol.collector_new()
+    // A.4.1: scope lineCardId (141), then exportedMessageTotalCount (41) and
+    // exportedFlowRecordTotalCount (42), 4 + 6 + 12 bytes and two of padding.
+    var a41 = load(msg(1, 0, set(3, "0102" + "0003" + "0001" + "008d0004" + "00290002" + "002a0002" + "0000")))
+    test.assert_eq(ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var a41),
+        ipfixmsg.IPFIX_FAULT_NONE)
+    let i1 = ipfixcol.collector_find(var col, 7, 1, 10, 258)
+    test.assert_eq(ipfixmsg.set_length(var a41, 16), 24)
+    test.assert_eq(ipfixcol.template_is_options(var col, i1), true)
+    test.assert_eq(ipfixcol.template_scope_count(var col, i1), 1)
+    test.assert_eq(ipfixcol.template_field_count(var col, i1), 3)
+    test.assert_eq(ipfixcol.template_field_id(var col, i1, 0), 141)
+    test.assert_eq(ipfixcol.template_field_is_scope(var col, i1, 0), true)
+    test.assert_eq(ipfixcol.template_field_is_scope(var col, i1, 1), false)
+
+    test.case("A.4.2: the second option field is enterprise-specific, number 42 of 32473")
+    var a42 = load(msg(1,
+        0,
+        set(3, "0103" + "0003" + "0001" + "008d0004" + "00290002" + "802a0004" + "00007ed9" + "0000")))
+    let _r2 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var a42)
+    test.assert_eq(ipfixmsg.set_length(var a42, 16), 28)
+    let i2 = ipfixcol.collector_find(var col, 7, 1, 10, 259)
+    test.assert_eq(ipfixcol.template_field_id(var col, i2, 2), 42)
+    test.assert_eq(ipfixcol.template_field_enterprise(var col, i2, 2), 32473)
+    test.assert_eq(ipfixcol.template_field_type(var col, i2, 2), ipfixie.IPFIX_T_OCTETS)
+    test.assert_eq(ipfixcol.template_field_length(var col, i2, 2), 4)
+
+@test
+fn test_the_appendix_a_enterprise_scope_and_its_data_set() [io]
+    var col = ipfixcol.collector_new()
+    // A.4.3 and A.4.4 in one message of 16 + 28 + 20 = 64 bytes.
+    var a = load(msg(1,
+        3,
+        set(3, "0104" + "0003" + "0001" + "807b0004" + "00007ed9" + "00290002" + "002a0002" + "0000") + set(260, "00000001" + "0159" + "27d9" + "00000002" + "02b2" + "4fb2")))
+    test.assert_eq(a.len(), 64)
+    test.assert_eq(ipfixmsg.ipfix_sequence(var a), 3)
+    test.assert_eq(ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var a),
+        ipfixmsg.IPFIX_FAULT_NONE)
+    let idx = ipfixcol.collector_find(var col, 7, 1, 10, 260)
+    test.assert_eq(ipfixcol.template_scope_count(var col, idx), 1)
+    test.assert_eq(ipfixcol.template_field_id(var col, idx, 0), 123)
+    test.assert_eq(ipfixcol.template_field_enterprise(var col, idx, 0), 32473)
+
+    let set_at = ipfixmsg.next_set(var a, ipfixmsg.first_set(var a))
+    test.assert_eq(ipfixcol.data_template(var col, 7, var a, set_at), idx)
+    test.assert_eq(ipfixcol.record_count(var a, var col, idx, set_at), 2)
+    let r0 = ipfixcol.record_first(var a, var col, idx, set_at)
+    let r1 = ipfixcol.record_next(var a, var col, idx, set_at, r0)
+
+    test.case("the enterprise scope field is bytes; the options are 345 messages and 10201 flows")
+    let scope = ipfixcol.field_value(var a, var col, idx, set_at, r0, 0)
+    test.assert_eq(scope.kind, ipfixie.IPFIX_T_OCTETS)
+    test.assert_eq(scope.len, 4)
+    test.assert_eq(ipfixmsg.u32_at(var a, scope.at), 1)
+    test.assert_eq(ipfixcol.field_value(var a, var col, idx, set_at, r0, 1).u, 345)
+    test.assert_eq(ipfixcol.field_value(var a, var col, idx, set_at, r0, 2).u, 10201)
+    test.assert_eq(ipfixmsg.u32_at(var a, ipfixcol.field_value(var a, var col, idx, set_at, r1, 0).at), 2)
+    test.assert_eq(ipfixcol.field_value(var a, var col, idx, set_at, r1, 1).u, 690)
+    test.assert_eq(ipfixcol.field_value(var a, var col, idx, set_at, r1, 2).u, 20402)
+    test.assert_eq(ipfixcol.field_value(var a, var col, idx, set_at, r1, 2).kind, ipfixie.IPFIX_T_UNSIGNED64)
+
+@test
+fn test_an_options_template_with_a_bad_scope_count_is_not_kept() [io]
+    var col = ipfixcol.collector_new()
+    test.case("a scope field count of zero")
+    var a = load(msg(1, 0, set(3, "0102" + "0002" + "0000" + "008d0004" + "00290002")))
+    let _r = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var a)
+    test.assert_eq(col.dropped, 1)
+    test.case("a scope field count above the field count")
+    var b = load(msg(1, 0, set(3, "0102" + "0002" + "0003" + "008d0004" + "00290002")))
+    let _r2 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var b)
+    test.assert_eq(col.dropped, 2)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 0)
+    test.case("an options template with a field count the set cannot hold")
+    var c = load(msg(1, 0, set(3, "0102" + "0009" + "0001" + "008d0004")))
+    let _r3 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var c)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 0)
+
+// ── Variable-length fields (section 7) ──────────────────────────────
+
+@test
+fn test_variable_length_fields_use_the_one_and_three_byte_forms() [io]
+    var col = ipfixcol.collector_new()
+    // Template 300: interfaceName (82) of variable length, then
+    // protocolIdentifier (4) of one byte.
+    //   record 1: 03 "eth" 06                          5 bytes
+    //   record 2: ff 0104 <260 letters a> 11           264 bytes
+    //   padding: 00                                    1 byte, shorter than a record
+    let r1 = "03" + "657468" + "06"
+    let r2 = "ff" + "0104" + "61".repeat(260) + "11"
+    var m = load(msg(1, 0, set(2, "012c" + "0002" + "0052ffff" + "00040001") + set(300, r1 + r2 + "00")))
+    test.assert_eq(ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var m),
+        ipfixmsg.IPFIX_FAULT_NONE)
+    let idx = ipfixcol.collector_find(var col, 7, 1, 10, 300)
+    test.assert_eq(ipfixcol.template_field_length(var col, idx, 0), 65535)
+    test.assert_eq(ipfixcol.template_field_type(var col, idx, 0), ipfixie.IPFIX_T_STRING)
+    let set_at = ipfixmsg.next_set(var m, ipfixmsg.first_set(var m))
+    test.assert_eq(ipfixcol.record_count(var m, var col, idx, set_at), 2)
+    let a = ipfixcol.record_first(var m, var col, idx, set_at)
+    test.assert_eq(ipfixcol.record_size(var m, var col, idx, set_at, a), 5)
+    let b = ipfixcol.record_next(var m, var col, idx, set_at, a)
+    test.assert_eq(ipfixcol.record_size(var m, var col, idx, set_at, b), 264)
+    test.assert_eq(ipfixcol.record_next(var m, var col, idx, set_at, b), -1)
+
+    test.case("the name of the first record is the three bytes eth")
+    let name = ipfixcol.field_value(var m, var col, idx, set_at, a, 0)
+    test.assert_eq(name.kind, ipfixie.IPFIX_T_STRING)
+    test.assert_eq(name.len, 3)
+    test.assert_eq(ipfixmsg.u8_at(var m, name.at), 0x65)
+    test.assert_eq(ipfixmsg.u8_at(var m, name.at + 2), 0x68)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, a, 1).u, 6)
+
+    test.case("the second record's name is 260 bytes long and the protocol follows it")
+    let big = ipfixcol.field_value(var m, var col, idx, set_at, b, 0)
+    test.assert_eq(big.len, 260)
+    test.assert_eq(big.at, b + 3)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, b, 1).u, 17)
+
+    test.case("a length byte of 255 is the long form even when the length is under 255")
+    var long_form = load(msg(1, 0, set(2, "012d" + "0001" + "0052ffff") + set(301, "ff" + "0002" + "6162")))
+    let _rl = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var long_form)
+    let idx2 = ipfixcol.collector_find(var col, 7, 1, 10, 301)
+    let s2 = ipfixmsg.next_set(var long_form, ipfixmsg.first_set(var long_form))
+    test.assert_eq(ipfixcol.field_value(var long_form, var col, idx2, s2, ipfixcol.record_first(var long_form, var col, idx2, s2), 0).len,
+        2)
+
+    test.case("a zero-length string")
+    var zero = load(msg(1, 0, set(301, "00")))
+    let sz = ipfixmsg.first_set(var zero)
+    test.assert_eq(ipfixcol.record_count(var zero, var col, idx2, sz), 1)
+    test.assert_eq(ipfixcol.field_value(var zero, var col, idx2, sz, ipfixcol.record_first(var zero, var col, idx2, sz), 0).len,
+        0)
+
+@test
+fn test_a_record_that_runs_past_its_set_is_not_read() [io]
+    var col = ipfixcol.collector_new()
+    var t = load(msg(1, 0, set(2, "012c" + "0001" + "0052ffff")))
+    let _rt = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1000, var t)
+    let idx = ipfixcol.collector_find(var col, 7, 1, 10, 300)
+    test.case("a length byte of 9 and four bytes of data")
+    var m = load(msg(1, 0, set(300, "09" + "61626364")))
+    let s = ipfixmsg.first_set(var m)
+    let r = ipfixcol.record_first(var m, var col, idx, s)
+    test.assert_eq(r >= 0, true)
+    test.assert_eq(ipfixcol.record_size(var m, var col, idx, s, r), -1)
+    test.assert_eq(ipfixcol.record_next(var m, var col, idx, s, r), -1)
+    test.assert_eq(ipfixcol.record_count(var m, var col, idx, s), 1)
+    test.assert_eq(ipfixcol.field_span(var m, var col, idx, s, r, 0).at, -1)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, s, r, 0).ok, false)
+    test.case("a three-byte length that is past the set")
+    var n = load(msg(1, 0, set(300, "ff" + "0100" + "6162")))
+    let s2 = ipfixmsg.first_set(var n)
+    test.assert_eq(ipfixcol.record_size(var n, var col, idx, s2, ipfixcol.record_first(var n, var col, idx, s2)),
+        -1)
+    test.case("a record offset that is not a record")
+    test.assert_eq(ipfixcol.record_size(var n, var col, idx, s2, -1), -1)
+    test.assert_eq(ipfixcol.field_span(var n, var col, idx, s2, -1, 0).at, -1)
+    test.assert_eq(ipfixcol.record_first(var n, var col, -1, s2), -1)
+    test.assert_eq(ipfixcol.field_span(var n, var col, -1, s2, 0, 0).at, -1)
+
+// ── NetFlow version 9 ───────────────────────────────────────────────
+
+// A version 9 export packet with count `count`, source identifier 100.
+fn nf9(count: Int, flowsets: Str) -> Str
+    "0009" + hex(count, 4) + "00002710" + "6553f100" + "00000007" + "00000064" + flowsets
+
+// A flowset with identifier `id` holding `body`.
+fn flowset(id: Int, body: Str) -> Str
+    hex(id, 4) + hex(4 + blen(body), 4) + body
+
+// Template 256 of four fields: IN_BYTES (1) of 4 bytes, IN_PKTS (2) of 4,
+// PROTOCOL (4) of 1, L4_SRC_PORT (7) of 2.
+fn nf9_template() -> Str
+    "0100" + "0004" + "00010004" + "00020004" + "00040001" + "00070002"
+
+@test
+fn test_a_netflow_9_template_and_data_flowset_are_read_by_the_same_reader() [io]
+    var col = ipfixcol.collector_new()
+    // Two records of 11 bytes and two bytes of padding.
+    var m = load(nf9(3, flowset(0, nf9_template()) + flowset(256,
+        "000003e8" + "00000005" + "06" + "0050" + "000007d0" + "0000000a" + "11" + "0035" + "0000")))
+    test.assert_eq(ipfixcol.collector_receive(var col, 5, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var m),
+        ipfixmsg.IPFIX_FAULT_NONE)
+    let idx = ipfixcol.collector_find(var col, 5, 100, 9, 256)
+    test.assert_eq(idx >= 0, true)
+    test.assert_eq(ipfixcol.collector_find(var col, 5, 100, 10, 256), -1)
+    test.assert_eq(ipfixcol.template_version(var col, idx), 9)
+    test.assert_eq(ipfixcol.template_field_count(var col, idx), 4)
+    test.assert_eq(ipfixcol.template_field_id(var col, idx, 2), 4)
+    test.assert_eq(ipfixcol.template_field_length(var col, idx, 3), 2)
+
+    let set_at = ipfixmsg.next_set(var m, ipfixmsg.first_set(var m))
+    test.assert_eq(ipfixcol.data_template(var col, 5, var m, set_at), idx)
+    test.assert_eq(ipfixcol.record_count(var m, var col, idx, set_at), 2)
+    let r0 = ipfixcol.record_first(var m, var col, idx, set_at)
+    let r1 = ipfixcol.record_next(var m, var col, idx, set_at, r0)
+    test.assert_eq(ipfixcol.record_size(var m, var col, idx, set_at, r0), 11)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r0, 0).u, 1000)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r0, 1).u, 5)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r0, 2).u, 6)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r0, 3).u, 80)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r1, 0).u, 2000)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r1, 2).u, 17)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r1, 3).u, 53)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r1, 3).kind, ipfixie.IPFIX_T_UNSIGNED16)
+
+    test.case("a withdrawal does not exist in version 9 and a field count of zero is not a template")
+    var z = load(nf9(1, flowset(0, "0100" + "0000")))
+    let _rz = ipfixcol.collector_receive(var col, 5, ipfixcol.IPFIX_TRANSPORT_TCP, 1001, var z)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 1)
+    test.assert_eq(col.dropped, 1)
+
+@test
+fn test_a_netflow_9_options_template_has_its_scope_and_option_lengths_in_bytes() [io]
+    var col = ipfixcol.collector_new()
+    // Options template 257: one scope field of type 1 (System) and 4
+    // bytes, one option field of type 41 (the exported packet total) and 4
+    // bytes.  The scope length and the option length are 4 bytes each.
+    var m = load(nf9(2,
+        flowset(1, "0101" + "0004" + "0004" + "00010004" + "00290004" + "0000") + flowset(257, "00000001" + "000186a0")))
+    let _r = ipfixcol.collector_receive(var col, 5, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var m)
+    let idx = ipfixcol.collector_find(var col, 5, 100, 9, 257)
+    test.assert_eq(idx >= 0, true)
+    test.assert_eq(ipfixcol.template_is_options(var col, idx), true)
+    test.assert_eq(ipfixcol.template_scope_count(var col, idx), 1)
+    test.assert_eq(ipfixcol.template_field_count(var col, idx), 2)
+    test.assert_eq(ipfixcol.template_field_id(var col, idx, 1), 41)
+    let set_at = ipfixmsg.next_set(var m, ipfixmsg.first_set(var m))
+    let r = ipfixcol.record_first(var m, var col, idx, set_at)
+    test.assert_eq(ipfixcol.field_value(var m, var col, idx, set_at, r, 1).u, 100000)
+
+@test
+fn test_netflow_9_records_that_are_not_templates_are_dropped() [io]
+    var col = ipfixcol.collector_new()
+    test.case("an identifier below 256")
+    var a = load(nf9(1, flowset(0, "00ff" + "0001" + "00010004")))
+    let _r1 = ipfixcol.collector_receive(var col, 5, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var a)
+    test.assert_eq(col.dropped, 1)
+    test.case("an options template with no scope")
+    var b = load(nf9(1, flowset(1, "0101" + "0000" + "0004" + "00290004" + "0000")))
+    let _r2 = ipfixcol.collector_receive(var col, 5, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var b)
+    test.assert_eq(col.dropped, 2)
+    test.case("a template that does not fit its flowset")
+    var c = load(nf9(1, flowset(0, "0100" + "0009" + "00010004")))
+    let _r3 = ipfixcol.collector_receive(var col, 5, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var c)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 0)
+    test.case("a version 5 datagram has no template and is taken without effect")
+    var v5 = load("0005" + "0001" + "00".repeat(20) + "00".repeat(48))
+    test.assert_eq(ipfixcol.collector_receive(var col, 5, ipfixcol.IPFIX_TRANSPORT_UDP, 1000, var v5),
+        ipfixmsg.IPFIX_FAULT_NONE)
+    test.assert_eq(ipfixcol.collector_template_count(var col), 0)
