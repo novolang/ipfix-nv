@@ -8,7 +8,6 @@
 
 use std.test
 use std.bytes
-use std.str
 use ipfixmsg
 use ipfixexp
 use ipfixcol
