@@ -183,6 +183,7 @@ fn test_a_template_with_the_same_definition_is_refreshed_not_redefined() [io]
 
     test.case("and its age is counted from the last refresh")
     test.assert_eq(ipfixcol.collector_expire(var col, 5500, 1000), 0)
+    test.assert_eq(ipfixcol.collector_expire(var col, 6000, 1000), 0)
     test.assert_eq(ipfixcol.collector_expire(var col, 6001, 1000), 1)
     test.assert_eq(ipfixcol.collector_template_count(var col), 0)
 
@@ -202,10 +203,23 @@ fn test_a_different_definition_under_the_same_name_replaces_the_template() [io]
     let _r4 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1003, var c)
     test.assert_eq(col.redefined, 3)
     test.assert_eq(ipfixcol.template_field_length(var col, ipfixcol.collector_find(var col, 7, 1, 10, 256), 4), 8)
+    test.case("a change of a field's enterprise number too")
+    var e = load(msg(1,
+        0,
+        set(2, "01000005" + "00080004" + "000c0004" + "800f0004" + "00007ed9" + "00020004" + "00010004")))
+    var f = load(msg(1,
+        0,
+        set(2, "01000005" + "00080004" + "000c0004" + "800f0004" + "00007eda" + "00020004" + "00010004")))
+    let _r6 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1004, var e)
+    let before = col.redefined
+    let _r7 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1005, var f)
+    test.assert_eq(col.redefined, before + 1)
+    test.assert_eq(ipfixcol.template_field_enterprise(var col, ipfixcol.collector_find(var col, 7, 1, 10, 256), 2),
+        32474)
     test.case("a change of a field's identifier too")
     var d = load(msg(1, 0, set(2, "01000005" + "00080004" + "000c0004" + "000f0004" + "00020004" + "00030008")))
     let _r5 = ipfixcol.collector_receive(var col, 7, ipfixcol.IPFIX_TRANSPORT_TCP, 1004, var d)
-    test.assert_eq(col.redefined, 4)
+    test.assert_eq(col.redefined, 6)
 
 @test
 fn test_a_ninth_template_does_not_fit_the_table() [io]
