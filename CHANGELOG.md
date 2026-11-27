@@ -5,6 +5,12 @@ All notable changes to ipfix-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.1
+
+### Changed
+
+- The README program calls the exporter functions (`exporter_begin`, `put_template`, `close_set`, `put_u32`, `exporter_end`) without a binding.  The `push` of the template fields keeps `let _ =` and carries a comment that says the five fields fit the list.  No signature of the package changed.
+
 ## 0.1.0
 
 First release.

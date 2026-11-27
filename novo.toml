@@ -1,6 +1,6 @@
 [package]
 name        = "ipfix-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "IPFIX (RFC 7011 and RFC 7012) with NetFlow v9 (RFC 3954) and v5 for a device with no heap: the message and set headers, templates and options templates, data records with fixed and variable-length fields decoded by the abstract data type of their information element, a collector that keeps templates per observation domain and transport session, the IANA information element names and types, and an exporter that emits templates and data records."
 license     = "Apache-2.0"
 

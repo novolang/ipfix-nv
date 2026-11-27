@@ -33,25 +33,26 @@ fn main() [io]
     // The exporter side: observation domain 1, first message sequence 0.
     var exporter = ipfixexp.exporter_new(1, 0)
     var message: Vec[u8; 1500] = Vec.new()
-    let _begin = ipfixexp.exporter_begin(var exporter, var message, 1700000000)
+    ipfixexp.exporter_begin(var exporter, var message, 1700000000)
 
     // Template 256: source, destination and next hop address, packet count,
     // octet count, each of four bytes.
     var fields: Vec[ipfixmsg.IpfixField; 24] = Vec.new()
     for id in [8, 12, 15, 2, 1]
-        let _p = fields.push(ipfixmsg.field(id, 4, 0))
+        // The five fields fit the 24 the list holds.
+        let _ = fields.push(ipfixmsg.field(id, 4, 0))
     let templates = ipfixexp.open_set(var message, 2)
-    let _t = ipfixexp.put_template(var message, 256, var fields)
-    let _c = ipfixexp.close_set(var message, templates, false)
+    ipfixexp.put_template(var message, 256, var fields)
+    ipfixexp.close_set(var message, templates, false)
 
     // Two flows in a data set of template 256.
     let data = ipfixexp.open_set(var message, 256)
     for flow in [[0xC000020C, 0xC00002FE, 0xC0000201, 5009, 5344385], [0xC000021B, 0xC0000217, 0xC0000202, 748, 388934]]
         for value in flow
-            let _w = ipfixexp.put_u32(var message, value)
+            ipfixexp.put_u32(var message, value)
         ipfixexp.end_record(var exporter)
-    let _d = ipfixexp.close_set(var message, data, true)
-    let _end = ipfixexp.exporter_end(var exporter, var message)
+    ipfixexp.close_set(var message, data, true)
+    ipfixexp.exporter_end(var exporter, var message)
 
     // The collector side: transport session 1.
     var collector = ipfixcol.collector_new()
