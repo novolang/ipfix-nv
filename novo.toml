@@ -1,6 +1,6 @@
 [package]
 name        = "ipfix-nv"
-version     = "0.1.1"
+version     = "0.1.2"
 description = "IPFIX (RFC 7011 and RFC 7012) with NetFlow v9 (RFC 3954) and v5 for a device with no heap: the message and set headers, templates and options templates, data records with fixed and variable-length fields decoded by the abstract data type of their information element, a collector that keeps templates per observation domain and transport session, the IANA information element names and types, and an exporter that emits templates and data records."
 license     = "Apache-2.0"
 
@@ -23,7 +23,7 @@ category    = "networking"
 tags        = ["ipfix", "netflow", "netflow-v9", "netflow-v5", "rfc7011", "rfc7012", "rfc3954", "telemetry", "sans-io", "embedded", "no-alloc"]
 repository  = "https://github.com/novolang/ipfix-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.24.1"
+novo        = ">= 0.26.3"
 
 [docs.pages]
 "README.md" = "Flow records for a device with no heap"

@@ -5,6 +5,13 @@ All notable changes to ipfix-nv are recorded here. The format is
 package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 with the pre-1.0 rule that a breaking change bumps the MINOR number.
 
+## 0.1.2 — 2026-11-29
+
+### Changed
+
+- A floating-point information element is read with `float.from_bits32` and `float.from_bits`, and a signed integer is sign-extended with `bits.sign_extend`.  The private power-of-two loop and the two bit-assembling routines are replaced; an infinity or a not-a-number still reads as 0.0, as a test before the call.  The device image of the embedded probe is 2,656 bytes smaller.  No signature of the package changed.
+- The toolchain floor is 0.26.3, the release that has these calls.
+
 ## 0.1.1
 
 ### Changed

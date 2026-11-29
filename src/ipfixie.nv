@@ -744,55 +744,23 @@ fn low_word(var m: Vec[u8; 1500], at: Int, len: Int) -> Int
     else
         be_bits(var m, at, len)
 
-// 2 raised to `e`, for the exponents of a 64-bit float.
-@tier(embedded)
-@no_alloc
-fn pow2(e: Int) -> Float
-    var r = 1.0
-    if e >= 0
-        for _ in 0..e
-            r = r * 2.0
-    else
-        for _ in 0..0 - e
-            r = r / 2.0
-    r
-
 // The float whose IEEE 754 binary32 bits are `bits`; an infinity or a
 // NaN answers 0.0.
 @tier(embedded)
 @no_alloc
 fn float_of_bits32(bits: Int) -> Float
-    let e = (bits >> 23) & 0xFF
-    let mant = bits & 0x7FFFFF
-    var v = 0.0
-    if e == 255
-        v = 0.0
-    elif e == 0
-        v = mant as Float / 8388608.0 * pow2(-126)
-    else
-        v = (1.0 + mant as Float / 8388608.0) * pow2(e - 127)
-    if (bits >> 31) != 0
-        v = 0.0 - v
-    v
+    if ((bits >> 23) & 0xFF) == 255
+        return 0.0
+    float.from_bits32(bits)
 
 // The float whose IEEE 754 binary64 bits are `hi` and `lo`; an infinity
 // or a NaN answers 0.0.
 @tier(embedded)
 @no_alloc
 fn float_of_bits64(hi: Int, lo: Int) -> Float
-    let e = (hi >> 20) & 0x7FF
-    let mant_hi = hi & 0xFFFFF
-    let mant = mant_hi as Float * 4294967296.0 + lo as Float
-    var v = 0.0
-    if e == 2047
-        v = 0.0
-    elif e == 0
-        v = mant / 4503599627370496.0 * pow2(-1022)
-    else
-        v = (1.0 + mant / 4503599627370496.0) * pow2(e - 1023)
-    if (hi >> 31) != 0
-        v = 0.0 - v
-    v
+    if ((hi >> 20) & 0x7FF) == 2047
+        return 0.0
+    float.from_bits(((hi & 0xFFFFFFFF) << 32) | (lo & 0xFFFFFFFF))
 
 // The `len` bytes at `at` as a signed number, sign-extended from the
 // top bit of the first byte.
@@ -800,8 +768,8 @@ fn float_of_bits64(hi: Int, lo: Int) -> Float
 @no_alloc
 fn signed_bits(var m: Vec[u8; 1500], at: Int, len: Int) -> Int
     let v = be_bits(var m, at, len)
-    if len < 8 and len > 0 and (ipfixmsg.u8_at(var m, at) & 0x80) != 0
-        v - (1 << (8 * len))
+    if len > 0 and len < 8
+        bits.sign_extend(v, 8 * len)
     else
         v
 
